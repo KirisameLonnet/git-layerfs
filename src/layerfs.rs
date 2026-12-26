@@ -1,0 +1,343 @@
+//! Running the `layerfs` program against the home that `git layerfs` keeps for itself.
+
+use std::fs::{self, File, TryLockError};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
+
+use crate::{Result, git};
+
+/// The most worktrees one repository's daemon holds. LayerFS allows no more, and its own
+/// default is 16.
+const WORKSPACES: &str = "256";
+/// The one project of each repository's Store.
+const PROJECT: &str = "repo";
+
+/// Why `layerfs` refused a call.
+#[derive(Debug)]
+pub struct Refusal {
+    /// Its stable name, such as `Busy`; empty when `layerfs` gave none.
+    pub kind: String,
+    pub message: String,
+}
+
+impl From<Refusal> for String {
+    fn from(refusal: Refusal) -> Self {
+        format!("layerfs refused ({}): {}", refusal.kind, refusal.message)
+    }
+}
+
+type Answer = std::result::Result<Value, Refusal>;
+
+pub struct LayerFs {
+    program: PathBuf,
+    build: Option<PathBuf>,
+    /// Folder of this tool: the LayerFS root, and the list of repositories.
+    root: PathBuf,
+}
+
+impl LayerFs {
+    /// Settings from Git config: `layerfs.program`, `layerfs.build` and `layerfs.root`.
+    pub fn from_config() -> Result<Self> {
+        if !cfg!(target_os = "linux") {
+            return Err("only Linux is supported".to_owned());
+        }
+        let root = match git::config_path("layerfs.root") {
+            Some(root) => root,
+            None => std::env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .or_else(|| std::env::home_dir().map(|home| home.join(".local/share")))
+                .ok_or("no home folder; set the Git config `layerfs.root`")?
+                .join("git-layerfs"),
+        };
+        Ok(Self {
+            program: git::config_path("layerfs.program").unwrap_or_else(|| "layerfs".into()),
+            build: git::config_path("layerfs.build"),
+            root,
+        })
+    }
+
+    fn command(&self, program: Command) -> Command {
+        let mut command = program;
+        command
+            .env("LAYERFS_ROOT", self.root.join("layerfs"))
+            .env("LAYERFS_CALLER", "git_layerfs")
+            // `/` is never a worktree, so this program never keeps one busy.
+            .current_dir("/")
+            .stdin(Stdio::null());
+        if let Some(build) = &self.build {
+            command.env("LAYERFS_BUILD", build);
+        }
+        command
+    }
+
+    fn call(&self, arguments: &[&str]) -> Answer {
+        self.answer(Command::new(&self.program), arguments)
+    }
+
+    /// A call that may start the Store's daemon. The daemon lives in the cgroup of whoever
+    /// starts it, so it would end, with every uncommitted change, when the service that called
+    /// Git restarts. A scope of its own keeps it apart from the caller.
+    fn call_in_scope(&self, arguments: &[&str]) -> Answer {
+        // systemd-run replaces `$NAME` in the arguments, also in a path. The versions without
+        // the option that stops it do not do so for a scope.
+        for literal in [&["--expand-environment=no"][..], &[]] {
+            let scope = || {
+                let mut command = Command::new("systemd-run");
+                command
+                    .args(["--user", "--scope", "--quiet", "--collect"])
+                    .args(literal)
+                    .arg("--")
+                    .stdin(Stdio::null());
+                command
+            };
+            let works = scope().arg("true").output();
+            if works.is_ok_and(|output| output.status.success()) {
+                let mut command = scope();
+                command.arg(&self.program);
+                return self.answer(command, arguments);
+            }
+        }
+        self.call(arguments)
+    }
+
+    fn answer(&self, program: Command, arguments: &[&str]) -> Answer {
+        let output = self
+            .command(program)
+            .args(arguments)
+            .arg("--json")
+            .output()
+            .map_err(|error| Refusal {
+                kind: "NotRun".to_owned(),
+                message: format!("cannot run {}: {error}", self.program.display()),
+            })?;
+        if output.status.success() {
+            return serde_json::from_slice(&output.stdout).map_err(|error| Refusal {
+                kind: "BadAnswer".to_owned(),
+                message: format!("`layerfs {}`: {error}", arguments.join(" ")),
+            });
+        }
+        let text = String::from_utf8_lossy(&output.stderr);
+        let refused = text
+            .lines()
+            .find_map(|line| serde_json::from_str::<Value>(line).ok());
+        let field = |name| {
+            let value = refused.as_ref()?.get(name)?.as_str()?;
+            Some(value.to_owned())
+        };
+        Err(Refusal {
+            kind: field("error").unwrap_or_default(),
+            message: field("message").unwrap_or_else(|| text.trim().to_owned()),
+        })
+    }
+
+    /// Name of the LayerFS home, new for each one created. `None` when there is no home.
+    pub fn home(&self) -> Option<String> {
+        fs::read_to_string(self.root.join("home-id")).ok()
+    }
+
+    /// Create the LayerFS home if there is none, remember the repository at `common`, and return
+    /// the home's name.
+    pub fn prepare(&self, common: &Path) -> Result<String> {
+        fs::create_dir_all(&self.root)
+            .map_err(|error| format!("{}: {error}", self.root.display()))?;
+        let _lock = lock(&self.root.join("lock"))?;
+        if self.home().is_none() {
+            let layerfs = self.root.join("layerfs");
+            fs::create_dir_all(&layerfs)
+                .map_err(|error| format!("{}: {error}", layerfs.display()))?;
+            self.call(&["home", "init"])?;
+            self.call(&[
+                "machine",
+                "update",
+                "linux-host",
+                "--workspaces",
+                WORKSPACES,
+            ])?;
+            write(&self.root.join("home-id"), unique("home").as_bytes())?;
+        }
+        self.remember(common)?;
+        self.home().ok_or("the LayerFS home has no name".to_owned())
+    }
+
+    /// Put the repository at `common` on the list for `mount --all`.
+    fn remember(&self, common: &Path) -> Result<()> {
+        let common = common
+            .to_str()
+            .ok_or("the repository's path is not UTF-8")?;
+        let mut repositories = self.repositories()?;
+        if repositories.iter().any(|known| known == Path::new(common)) {
+            return Ok(());
+        }
+        repositories.push(common.into());
+        let bytes = serde_json::to_vec_pretty(&repositories).map_err(|error| error.to_string())?;
+        write(&self.root.join("repositories.json"), &bytes)
+    }
+
+    /// Git directories of every repository `git layerfs add` was used in.
+    pub fn repositories(&self) -> Result<Vec<PathBuf>> {
+        let path = self.root.join("repositories.json");
+        match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|error| format!("{}: {error}", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(format!("{}: {error}", path.display())),
+        }
+    }
+
+    /// Create `store` with one empty project.
+    pub fn create_store(&self, store: &str) -> Result<()> {
+        let empty = self.root.join(format!("empty-{store}"));
+        fs::create_dir_all(&empty).map_err(|error| format!("{}: {error}", empty.display()))?;
+        let created = self.call(&["store", "create", store]).and_then(|_| {
+            let folder = empty.to_string_lossy();
+            self.call(&["project", "init", &project(store), &folder])
+        });
+        let _ = fs::remove_dir(&empty);
+        created?;
+        Ok(())
+    }
+
+    pub fn fork(&self, store: &str, branch: &str, from: &str) -> Result<()> {
+        self.call(&["branch", "fork", &project(store), branch, from])?;
+        Ok(())
+    }
+
+    /// Remove `branch`; one that is already gone counts as removed.
+    pub fn remove_branch(&self, store: &str, branch: &str) -> Result<()> {
+        match self.call(&["branch", "remove", &project(store), branch]) {
+            Ok(_) => Ok(()),
+            Err(refusal) if refusal.kind == "NotFound" => Ok(()),
+            Err(refusal) => Err(refusal.into()),
+        }
+    }
+
+    /// Mount `branch` at the empty folder `path` as the Workspace `name`, with the kernel's
+    /// write cache on.
+    pub fn mount(&self, store: &str, branch: &str, name: &str, path: &Path) -> Result<()> {
+        let path = path.to_str().ok_or("the worktree's path is not UTF-8")?;
+        self.call_in_scope(&[
+            "workspace",
+            "mount",
+            &project(store),
+            branch,
+            "--host",
+            "--path",
+            path,
+            "--name",
+            name,
+            "--writeback",
+        ])?;
+        Ok(())
+    }
+
+    /// Whether LayerFS has a record of the Workspace `name`: mounted, left by a dead daemon, or
+    /// kept with its changes after one.
+    pub fn knows(&self, store: &str, name: &str) -> Result<bool> {
+        let project = project(store);
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut arguments = vec!["workspace", "list", "--project", &project];
+            arguments.extend(["--limit", "1000"]);
+            if let Some(cursor) = &cursor {
+                arguments.extend(["--cursor", cursor]);
+            }
+            let page = self.call(&arguments)?;
+            let handle = handle(name);
+            let named = |list: &str| {
+                let rows = page[list].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                rows.iter().any(|row| row["workspace"] == *handle)
+            };
+            if named("items") || named("kept") {
+                return Ok(true);
+            }
+            match page["next_cursor"].as_str() {
+                Some(next) => cursor = Some(next.to_owned()),
+                None => return Ok(false),
+            }
+        }
+    }
+
+    pub fn commit(&self, name: &str, message: &str) -> Result<()> {
+        self.call(&["workspace", "commit", &handle(name), "-m", message])?;
+        Ok(())
+    }
+
+    /// End the Workspace `name` and drop what it has not committed. `Busy` changes nothing.
+    pub fn unmount(&self, name: &str) -> std::result::Result<(), Refusal> {
+        self.call(&["workspace", "unmount", &handle(name), "--discard"])
+            .map(drop)
+    }
+}
+
+fn project(store: &str) -> String {
+    format!("{store}/{PROJECT}")
+}
+
+fn handle(name: &str) -> String {
+    format!("host:{name}")
+}
+
+/// Wait for, and hold, the exclusive lock of the file at `path`.
+pub fn lock(path: &Path) -> Result<File> {
+    let lock = || {
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)?;
+        file.lock()?;
+        Ok(file)
+    };
+    lock().map_err(|error: std::io::Error| format!("{}: {error}", path.display()))
+}
+
+/// Wait for the lock of the file at `path`, but no longer than `limit`.
+pub fn lock_within(path: &Path, limit: Duration) -> Result<File> {
+    let named = |error: std::io::Error| format!("{}: {error}", path.display());
+    let end = Instant::now() + limit;
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(named)?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::Error(error)) => return Err(named(error)),
+            Err(TryLockError::WouldBlock) if Instant::now() >= end => {
+                return Err("another git-layerfs command is running in this repository".to_owned());
+            }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+/// Replace the file at `path` with `bytes` in one step that also a power loss leaves whole.
+pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let new = path.with_extension("new");
+    let replace = || {
+        let mut file = File::create(&new)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&new, path)
+    };
+    replace().map_err(|error: std::io::Error| format!("{}: {error}", path.display()))
+}
+
+/// A LayerFS name that was never used: a removed Branch's name stays taken.
+pub fn unique(prefix: &str) -> String {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{time:x}-{:x}-{count:x}", std::process::id())
+}
