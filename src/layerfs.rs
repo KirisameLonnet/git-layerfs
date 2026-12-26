@@ -208,6 +208,25 @@ impl LayerFs {
         Ok(())
     }
 
+    /// Fork a single-Commit shallow snapshot of `from`, dropping earlier Commit ancestry so
+    /// removing `from` lets `store compact` reclaim dead intermediate Commits. Returns `Ok(true)`
+    /// when shallow fork succeeded, or falls back to a normal fork (`Ok(false)`) on older LayerFS
+    /// builds that do not know `--shallow`.
+    pub fn fork_shallow(&self, store: &str, branch: &str, from: &str) -> Result<bool> {
+        match self.call(&["branch", "fork", &project(store), branch, from, "--shallow"]) {
+            Ok(_) => Ok(true),
+            Err(refusal)
+                if refusal.kind.is_empty()
+                    || refusal.kind == "InvalidInput"
+                    || refusal.message.contains("shallow") =>
+            {
+                self.fork(store, branch, from)?;
+                Ok(false)
+            }
+            Err(refusal) => Err(refusal.into()),
+        }
+    }
+
     /// Remove `branch`; one that is already gone counts as removed.
     pub fn remove_branch(&self, store: &str, branch: &str) -> Result<()> {
         match self.call(&["branch", "remove", &project(store), branch]) {
@@ -268,10 +287,77 @@ impl LayerFs {
         Ok(())
     }
 
+    /// Commit `name` if it has changes. Returns `true` when a new Commit was created.
+    pub fn commit_if_dirty(&self, name: &str, message: &str) -> Result<bool> {
+        let answer = self.call(&["workspace", "commit", &handle(name), "-m", message])?;
+        Ok(!answer["unchanged"].as_bool().unwrap_or(false))
+    }
+
     /// End the Workspace `name` and drop what it has not committed. `Busy` changes nothing.
     pub fn unmount(&self, name: &str) -> std::result::Result<(), Refusal> {
         self.call(&["workspace", "unmount", &handle(name), "--discard"])
             .map(drop)
+    }
+
+    /// End the Workspace `name` only if it has no uncommitted changes.
+    pub fn unmount_clean(&self, name: &str) -> std::result::Result<(), Refusal> {
+        self.call(&["workspace", "unmount", &handle(name)])
+            .map(drop)
+    }
+
+    /// Reclaim dead bytes from `store`. Returns freed bytes.
+    pub fn compact(&self, store: &str) -> std::result::Result<u64, Refusal> {
+        let answer = self.call(&["store", "compact", store])?;
+        Ok(answer["freed_bytes"].as_u64().unwrap_or(0))
+    }
+
+    /// On-disk size and latest modification time of the kept overlay (`.sqlite` + `.sqlite-wal`)
+    /// for Workspace `name` in `store`, if present.
+    pub fn overlay_stats(&self, store: &str, name: &str) -> Result<Option<(u64, SystemTime)>> {
+        let project = project(store);
+        let handle = handle(name);
+        let mut cursor: Option<String> = None;
+        let id = loop {
+            let mut arguments = vec!["workspace", "list", "--project", &project, "--detail"];
+            arguments.extend(["--limit", "1000"]);
+            if let Some(cursor) = &cursor {
+                arguments.extend(["--cursor", cursor]);
+            }
+            let page = self.call(&arguments)?;
+            if let Some(found) = page["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|row| row["workspace"] == *handle)
+                .and_then(|row| row["id"].as_str())
+            {
+                break Some(found.to_owned());
+            }
+            match page["next_cursor"].as_str() {
+                Some(next) => cursor = Some(next.to_owned()),
+                None => break None,
+            }
+        };
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        let dir = self.root.join("layerfs/home/sandbox/host/kept").join(store);
+        let db = dir.join(format!("{id}.sqlite"));
+        let Ok(db_meta) = fs::symlink_metadata(&db) else {
+            return Ok(None);
+        };
+        let mut bytes = db_meta.len();
+        let mut modified = db_meta.modified().unwrap_or(UNIX_EPOCH);
+        let wal = dir.join(format!("{id}.sqlite-wal"));
+        if let Ok(wal_meta) = fs::symlink_metadata(&wal) {
+            bytes = bytes.saturating_add(wal_meta.len());
+            if let Ok(wal_time) = wal_meta.modified()
+                && wal_time > modified
+            {
+                modified = wal_time;
+            }
+        }
+        Ok(Some((bytes, modified)))
     }
 }
 

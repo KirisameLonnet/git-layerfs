@@ -19,7 +19,10 @@ usage: git layerfs add [-f] [-d] [-q] [-b <branch> | -B <branch>] [--[no-]track]
    or: git layerfs list [<git worktree list options>]
    or: git layerfs remove [-f] <worktree>
    or: git layerfs prune [-n] [-v]
-   or: git layerfs mount (--all | <worktree>)";
+   or: git layerfs mount (--all | <worktree>)
+   or: git layerfs warm [<worktree>]
+   or: git layerfs sync [--all | <worktree>] [--min-mb <MiB>] [--idle <seconds>]
+   or: git layerfs gc [--all]";
 
 fn main() -> ExitCode {
     let mut arguments = Vec::new();
@@ -39,6 +42,9 @@ fn main() -> ExitCode {
         "remove" => args::Remove::parse(rest).and_then(|remove| worktree::remove(&remove, rest)),
         "prune" => args::Prune::parse(rest).and_then(|prune| worktree::prune(&prune)),
         "mount" => args::Mount::parse(rest).and_then(|mount| worktree::mount(&mount)),
+        "warm" => args::Warm::parse(rest).and_then(|warm| worktree::warm(&warm)),
+        "sync" => args::Sync::parse(rest).and_then(|sync| worktree::sync(&sync)),
+        "gc" => args::Gc::parse(rest).and_then(|gc| worktree::gc(&gc)),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             Ok(())

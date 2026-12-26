@@ -24,6 +24,9 @@ pub struct Base {
     pub tree: String,
     /// The settings that change what Git writes for the same tree.
     pub conversion: String,
+    /// Whether this base carries shared build output (such as `target/`) from `git layerfs warm`.
+    #[serde(default)]
+    pub warm: bool,
 }
 
 /// How far the files of a worktree are. It is saved before each step, so that a command killed
@@ -187,6 +190,20 @@ impl Repo {
         load(&self.folder.join("base.json"))
     }
 
+    pub fn has_warm_base(&self) -> Result<bool> {
+        Ok(self.base()?.is_some_and(|base| base.warm))
+    }
+
+    /// The Store already recorded for this repository in the current LayerFS home, if any.
+    pub fn existing_store(&self, layerfs: &LayerFs) -> Result<Option<String>> {
+        let Some(home) = layerfs.home() else {
+            return Ok(None);
+        };
+        let known = load::<StoreRecord>(&self.folder.join("store.json"))?
+            .filter(|known| known.home == home && self.is_ours(&known.common));
+        Ok(known.map(|known| known.store))
+    }
+
     pub fn base_index(&self, base: &Base) -> PathBuf {
         self.folder.join(format!("{}.index", base.branch))
     }
@@ -224,22 +241,49 @@ impl Repo {
     }
 
     /// Make the clean checkout of `worktree` the starting point of the next ones.
-    pub fn replace_base(&self, layerfs: &LayerFs, worktree: &Worktree, tree: &str) -> Result<()> {
-        let old = self.base()?;
+    pub fn replace_base(
+        &self,
+        layerfs: &LayerFs,
+        worktree: &Worktree,
+        tree: &str,
+        warm: bool,
+    ) -> Result<()> {
         let store = &worktree.record.store;
+        let branch = unique("base");
+        layerfs.fork_shallow(store, &branch, &worktree.record.branch)?;
+        self.install_base(layerfs, store, branch, &worktree.saved_index(), tree, warm)
+    }
+
+    /// Record `branch` (with `index_path` matching `tree`) as the repository's shared base,
+    /// dropping any earlier base Branch.
+    pub fn install_base(
+        &self,
+        layerfs: &LayerFs,
+        store: &str,
+        branch: String,
+        index_path: &Path,
+        tree: &str,
+        warm: bool,
+    ) -> Result<()> {
+        let old = self.base()?;
         let base = Base {
-            branch: unique("base"),
+            branch,
             tree: tree.to_owned(),
             conversion: self.conversion()?,
+            warm,
         };
-        layerfs.fork(store, &base.branch, &worktree.record.branch)?;
-        copy_index(&worktree.saved_index(), &self.base_index(&base))?;
+        copy_index(index_path, &self.base_index(&base))?;
         save(&self.folder.join("base.json"), &base)?;
         if let Some(old) = old {
             let _ = fs::remove_file(self.base_index(&old));
             self.drop_branch(layerfs, store, &old.branch)?;
         }
         Ok(())
+    }
+
+    /// Directory inside `.git/layerfs` for temporary staging folders.
+    pub fn scratch_dir(&self) -> &Path {
+        &self.folder
     }
 
     /// Remove a LayerFS Branch now, or at a later prune if LayerFS still holds it.

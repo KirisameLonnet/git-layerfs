@@ -114,6 +114,96 @@ impl Mount {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub struct Warm {
+    pub path: String,
+}
+
+impl Warm {
+    pub fn parse(arguments: &[String]) -> Result<Self> {
+        match arguments {
+            [] => Ok(Self {
+                path: ".".to_owned(),
+            }),
+            [path] if !path.starts_with('-') => Ok(Self { path: path.clone() }),
+            _ => Err("`warm` takes at most one worktree".to_owned()),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum SyncTarget {
+    All,
+    One(String),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Sync {
+    pub target: SyncTarget,
+    pub min_mb: u64,
+    pub idle_secs: u64,
+}
+
+impl Sync {
+    pub fn parse(arguments: &[String]) -> Result<Self> {
+        let mut all = false;
+        let mut path = None;
+        let mut min_mb = 0_u64;
+        let mut idle_secs = 0_u64;
+        let mut rest = arguments.iter();
+        while let Some(argument) = rest.next() {
+            match argument.as_str() {
+                "--all" => all = true,
+                "--min-mb" => {
+                    let value = rest.next().ok_or("`--min-mb` needs a number")?;
+                    min_mb = value
+                        .parse()
+                        .map_err(|_| format!("invalid `--min-mb` value `{value}`"))?;
+                }
+                "--idle" => {
+                    let value = rest.next().ok_or("`--idle` needs a number of seconds")?;
+                    idle_secs = value
+                        .parse()
+                        .map_err(|_| format!("invalid `--idle` value `{value}`"))?;
+                }
+                other if other.starts_with('-') => {
+                    return Err(format!("`sync` does not support `{other}`"));
+                }
+                _ if path.is_some() => return Err("`sync` takes at most one worktree".to_owned()),
+                _ => path = Some(argument.clone()),
+            }
+        }
+        if all && path.is_some() {
+            return Err("`sync` takes `--all` or one worktree, not both".to_owned());
+        }
+        let target = match (all, path) {
+            (true, _) => SyncTarget::All,
+            (false, Some(path)) => SyncTarget::One(path),
+            (false, None) => SyncTarget::One(".".to_owned()),
+        };
+        Ok(Self {
+            target,
+            min_mb,
+            idle_secs,
+        })
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Gc {
+    pub all: bool,
+}
+
+impl Gc {
+    pub fn parse(arguments: &[String]) -> Result<Self> {
+        match arguments {
+            [] => Ok(Self { all: false }),
+            [all] if all == "--all" => Ok(Self { all: true }),
+            _ => Err("`gc` takes no arguments or `--all`".to_owned()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,5 +237,21 @@ mod tests {
         assert!(Prune::parse(&words("--expire now")).is_err());
         assert!(Remove::parse(&words("--warm /w")).is_err());
         assert!(Mount::parse(&words("--all /w")).is_err());
+        assert_eq!(Warm::parse(&[]).unwrap(), Warm { path: ".".into() });
+        assert_eq!(
+            Warm::parse(&words("/w")).unwrap(),
+            Warm { path: "/w".into() }
+        );
+        assert_eq!(
+            Sync::parse(&words("--all --min-mb 64 --idle 15")).unwrap(),
+            Sync {
+                target: SyncTarget::All,
+                min_mb: 64,
+                idle_secs: 15,
+            }
+        );
+        assert!(Sync::parse(&words("--all /w")).is_err());
+        assert_eq!(Gc::parse(&[]).unwrap(), Gc { all: false });
+        assert_eq!(Gc::parse(&words("--all")).unwrap(), Gc { all: true });
     }
 }

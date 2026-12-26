@@ -24,6 +24,9 @@ git config --global layerfs.build /path/to/build       # LAYERFS_BUILD, for a La
 | `git layerfs prune [-n] [-v]` | Removes worktrees whose folder is gone, and what a killed `add` left. A worktree whose files may still be in LayerFS stays, for example when a parent folder was renamed: put the folder back, or use `remove --force`. It waits at most 5 seconds for another `git layerfs` command |
 | `git layerfs mount --all` | Mounts every worktree of every repository again, after a reboot |
 | `git layerfs mount <worktree>` | Mounts one |
+| `git layerfs warm [<worktree>]` | Promotes a worktree's ignored build caches (such as `target/`) and clean `HEAD` into the shared shallow base Branch so future worktrees start warm |
+| `git layerfs sync [--all \| <worktree>] [--min-mb <MiB>] [--idle <seconds>]` | Commits dirty mounted worktrees (optionally only those whose overlay grew past `--min-mb` and stayed quiet for `--idle` seconds) so LayerFS deduplicates build output and shrinks overlays online |
+| `git layerfs gc [--all]` | Commits mounted worktrees, squashes multi-commit Branch histories of idle worktrees via shallow forks, drops removed branches, compacts the Store when idle, and remounts |
 
 Do not unmount a worktree with `fusermount3` or `umount`. LayerFS cannot mount it again until its daemon ends. If it happened, `git layerfs mount` saves the changes and says so. After `remove --force` of such a worktree, a `prune` after the daemon has ended deletes its data.
 

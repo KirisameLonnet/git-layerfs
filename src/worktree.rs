@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::args;
 use crate::layerfs::{LayerFs, unique};
@@ -104,13 +104,18 @@ fn fill(layerfs: &LayerFs, repo: &Repo, worktree: &mut Worktree) -> Result<()> {
     save_files(layerfs, worktree)?;
 
     // A sparse checkout leaves files out, so other worktrees cannot start from it.
+    // Never replace a warm base with a cold checkout.
     let sparse = git::output(
         git::at(&worktree.git_dir),
         &["config", "--type=bool", "--get", "core.sparseCheckout"],
     )
     .is_ok_and(|value| value == "true");
-    if !sparse && base.is_none_or(|base| base.tree != tree) {
-        repo.replace_base(layerfs, worktree, &tree)?;
+    let inherited_warm = base.as_ref().is_some_and(|base| base.warm);
+    if !sparse && base.as_ref().is_none_or(|base| base.tree != tree) {
+        let existing_warm = base.is_none() && repo.has_warm_base()?;
+        if !existing_warm {
+            repo.replace_base(layerfs, worktree, &tree, inherited_warm)?;
+        }
     }
     write_pointer(worktree)?;
     worktree.set(Files::Kept)
@@ -638,6 +643,268 @@ fn is_ready(worktree: &Worktree) -> Result<bool> {
 
 fn has_pointer(path: &Path) -> bool {
     path.join(".git").symlink_metadata().is_ok()
+}
+
+/// Promote the build output (ignored files such as `target/`) of a mounted worktree into the
+/// repository's shared shallow base Branch, with tracked files reset cleanly to `HEAD` and
+/// untracked non-ignored files removed.
+pub fn warm(warm: &args::Warm) -> Result<()> {
+    let layerfs = LayerFs::from_config()?;
+    let repo = Repo::open(git::common_dir()?)?;
+    let Some(worktree) = repo.worktree(&warm.path)? else {
+        return Err(format!("{} is not a worktree of git-layerfs", warm.path));
+    };
+    let path = &worktree.record.path;
+    if mounts::state(path)? != State::Live || worktree.record.files != Files::Kept {
+        return Err(format!(
+            "{} is not mounted; run `git layerfs mount {}` first",
+            path.display(),
+            path.display()
+        ));
+    }
+    let store = &worktree.record.store;
+    layerfs.commit_if_dirty(&worktree.record.branch, "git-layerfs warm")?;
+    let tree = git::output(git::at(&worktree.git_dir), &["rev-parse", "HEAD^{tree}"])?;
+
+    let staging = unique("warm");
+    layerfs.fork_shallow(store, &staging, &worktree.record.branch)?;
+    let mount_dir = repo.scratch_dir().join(&staging);
+    let temp_index = repo.scratch_dir().join(format!("{staging}.index"));
+    fs::create_dir(&mount_dir).map_err(|error| format!("{}: {error}", mount_dir.display()))?;
+
+    let prepared = (|| -> Result<String> {
+        layerfs.mount(store, &staging, &staging, &mount_dir)?;
+        let pointer = mount_dir.join(".git");
+        match fs::remove_file(&pointer) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                return Err(format!("{}: {error}", pointer.display()));
+            }
+            _ => {}
+        }
+        let seed_index = worktree.git_dir.join("index");
+        if seed_index.exists() {
+            copy_index(&seed_index, &temp_index)?;
+        }
+        let settings = [
+            "-c",
+            "core.splitIndex=false",
+            "-c",
+            "core.untrackedCache=false",
+            "-c",
+            "core.fsmonitor=false",
+        ];
+        let mut reset_cmd = git::in_worktree(&worktree.git_dir, &mount_dir);
+        reset_cmd.env("GIT_INDEX_FILE", &temp_index);
+        git::run(
+            reset_cmd,
+            &[&settings[..], &["read-tree", "-u", "--reset", &tree]].concat(),
+        )?;
+        // Remove untracked non-ignored files so new worktrees start with clean `git status`,
+        // while keeping ignored build caches (such as `target/` and `node_modules/`).
+        let mut clean_cmd = git::in_worktree(&worktree.git_dir, &mount_dir);
+        clean_cmd.env("GIT_INDEX_FILE", &temp_index);
+        git::run(clean_cmd, &["clean", "-fd", "--quiet"])?;
+
+        let committed = layerfs.commit_if_dirty(&staging, "git-layerfs warm base")?;
+        layerfs.unmount(&staging)?;
+        if committed {
+            let final_base = unique("base");
+            layerfs.fork_shallow(store, &final_base, &staging)?;
+            repo.drop_branch(&layerfs, store, &staging)?;
+            Ok(final_base)
+        } else {
+            Ok(staging.clone())
+        }
+    })();
+
+    if prepared.is_err() {
+        let _ = layerfs.unmount(&staging);
+        let _ = repo.drop_branch(&layerfs, store, &staging);
+    }
+    let _ = fs::remove_dir(&mount_dir);
+
+    let base_branch = match prepared {
+        Ok(branch) => branch,
+        Err(error) => {
+            let _ = fs::remove_file(&temp_index);
+            return Err(error);
+        }
+    };
+    let installed = repo.install_base(&layerfs, store, base_branch, &temp_index, &tree, true);
+    let _ = fs::remove_file(&temp_index);
+    installed
+}
+
+/// Commit mounted worktrees so LayerFS deduplicates changed build output into the Store and
+/// shrinks their overlays online.
+pub fn sync(sync: &args::Sync) -> Result<()> {
+    let layerfs = LayerFs::from_config()?;
+    match &sync.target {
+        args::SyncTarget::All => {
+            let mut failed = 0_usize;
+            for common in layerfs.repositories()? {
+                if !common.is_dir() {
+                    continue;
+                }
+                let Ok(repo) = Repo::open(common) else {
+                    failed += 1;
+                    continue;
+                };
+                for worktree in repo.worktrees().unwrap_or_default() {
+                    if let Err(error) = sync_one(&layerfs, &worktree, sync.min_mb, sync.idle_secs) {
+                        eprintln!("git-layerfs: {}: {error}", worktree.record.path.display());
+                        failed += 1;
+                    }
+                }
+            }
+            match failed {
+                0 => Ok(()),
+                count => Err(format!("{count} could not be synced")),
+            }
+        }
+        args::SyncTarget::One(path) => {
+            let repo = Repo::open(git::common_dir()?)?;
+            let Some(worktree) = repo.worktree(path)? else {
+                return Err(format!("{path} is not a worktree of git-layerfs"));
+            };
+            sync_one(&layerfs, &worktree, sync.min_mb, sync.idle_secs)
+        }
+    }
+}
+
+fn sync_one(layerfs: &LayerFs, worktree: &Worktree, min_mb: u64, idle_secs: u64) -> Result<()> {
+    let path = &worktree.record.path;
+    if worktree.record.files != Files::Kept
+        || layerfs.home().as_deref() != Some(&worktree.record.home)
+        || mounts::state(path)? != State::Live
+    {
+        return Ok(());
+    }
+    if min_mb > 0 || idle_secs > 0 {
+        let Some((bytes, modified)) =
+            layerfs.overlay_stats(&worktree.record.store, &worktree.record.branch)?
+        else {
+            return Ok(());
+        };
+        if bytes < min_mb.saturating_mul(1024 * 1024) {
+            return Ok(());
+        }
+        let elapsed = SystemTime::now()
+            .duration_since(modified)
+            .unwrap_or(Duration::ZERO);
+        if elapsed < Duration::from_secs(idle_secs) {
+            return Ok(());
+        }
+    }
+    layerfs.commit_if_dirty(&worktree.record.branch, "git-layerfs sync")?;
+    Ok(())
+}
+
+/// Commit live worktrees, squash multi-commit histories of idle worktrees via shallow forks,
+/// drop removed branches, compact the Store when no worktree is held busy, and remount.
+pub fn gc(gc: &args::Gc) -> Result<()> {
+    let layerfs = LayerFs::from_config()?;
+    let repos = if gc.all {
+        layerfs
+            .repositories()?
+            .into_iter()
+            .filter(|common| common.is_dir())
+            .collect()
+    } else {
+        vec![git::common_dir()?]
+    };
+    let mut failed = 0_usize;
+    for common in repos {
+        if let Err(error) = gc_repo(&layerfs, common) {
+            eprintln!("git-layerfs: gc: {error}");
+            failed += 1;
+        }
+    }
+    match failed {
+        0 => Ok(()),
+        count => Err(format!("gc failed for {count} repository(s)")),
+    }
+}
+
+fn gc_repo(layerfs: &LayerFs, common: std::path::PathBuf) -> Result<()> {
+    let repo = Repo::open(common)?;
+    let Some(store) = repo.existing_store(layerfs)? else {
+        return Ok(());
+    };
+    let mut unmounted = Vec::new();
+    let mut busy = 0_usize;
+    let worktrees = repo.worktrees()?;
+
+    let outcome = (|| -> Result<()> {
+        for mut worktree in worktrees {
+            if worktree.record.files != Files::Kept
+                || layerfs.home().as_deref() != Some(&worktree.record.home)
+            {
+                continue;
+            }
+            let path = worktree.record.path.clone();
+            match mounts::state(&path)? {
+                State::Live => {
+                    layerfs.commit_if_dirty(&worktree.record.branch, "git-layerfs gc")?;
+                    if layerfs.unmount_clean(&worktree.record.branch).is_ok() {
+                        unmounted.push(worktree.git_dir.clone());
+                    } else {
+                        busy += 1;
+                        continue;
+                    }
+                }
+                State::Unmounted => {
+                    if layerfs.knows(&worktree.record.store, &worktree.record.branch)? {
+                        // Kept crash overlay with uncommitted changes: leave intact.
+                        busy += 1;
+                        continue;
+                    }
+                }
+                State::Dead | State::Foreign => {
+                    busy += 1;
+                    continue;
+                }
+            }
+            // Squash this worktree's accumulated Commit history into one shallow snapshot.
+            let old_branch = worktree.record.branch.clone();
+            let new_branch = unique("w");
+            match layerfs.fork_shallow(&store, &new_branch, &old_branch) {
+                Ok(true) => {
+                    worktree.record.branch = new_branch;
+                    worktree.save()?;
+                    repo.drop_branch(layerfs, &store, &old_branch)?;
+                }
+                Ok(false) => {
+                    let _ = repo.drop_branch(layerfs, &store, &new_branch);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        repo.drop_held_branches(layerfs)?;
+        if busy == 0 {
+            let _ = layerfs.compact(&store);
+        }
+        Ok(())
+    })();
+
+    // Always remount every worktree that `gc` unmounted.
+    let mut remount_err = None;
+    for git_dir in unmounted {
+        if let Some(worktree) = repo
+            .worktrees()?
+            .into_iter()
+            .find(|worktree| worktree.git_dir == git_dir)
+            && let Err(error) = mount_one(layerfs, worktree)
+            && remount_err.is_none()
+        {
+            remount_err = Some(error);
+        }
+    }
+    outcome?;
+    if let Some(error) = remount_err {
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Git as someone in the folder `path` runs it.
