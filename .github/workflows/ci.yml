@@ -1,7 +1,7 @@
 name: ci
 on:
   push:
-    branches: [main]
+    branches: ["**"]
   pull_request:
 
 permissions:
@@ -12,23 +12,51 @@ env:
 
 jobs:
   test:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, layerfs: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, layerfs: linux-aarch64 }
+          - { os: macos-15, layerfs: darwin-aarch64 }
+          - { os: macos-15-intel, layerfs: darwin-x86_64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: rustup toolchain install 1.89 --profile minimal --component rustfmt,clippy && rustup default 1.89
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --locked
-      - run: sudo apt-get update && sudo apt-get install -y fuse3
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y fuse3
       - name: Get LayerFS
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p "$RUNNER_TEMP/layerfs" && cd "$RUNNER_TEMP/layerfs"
-          file="layerfs-$LAYERFS-linux-x86_64.tar.gz"
+          file="layerfs-$LAYERFS-${{ matrix.layerfs }}.tar.gz"
           gh release download "$LAYERFS" --repo Ephemeral-AI-Lab/layerfs -p "$file" -p SHA256SUMS
           sha256sum -c SHA256SUMS --ignore-missing
           tar xzf "$file"
-      - run: tests/all.sh "$RUNNER_TEMP/layerfs/bin"
+      # macOS allows 104 bytes for the path of a socket, and its own temporary folder takes half.
+      - run: TMPDIR=/tmp tests/all.sh "$RUNNER_TEMP/layerfs/bin"
+      - name: Other users
+        if: runner.os == 'Linux'
+        run: |
+          echo user_allow_other | sudo tee -a /etc/fuse.conf
+          tests/other-users.sh "$RUNNER_TEMP/layerfs/bin"
+      - name: PostgreSQL
+        if: runner.os == 'Linux'
+        env:
+          PG_URL: postgresql://127.0.0.1:5432/layerfs?sslmode=disable
+          PG_USER: postgres
+          PG_PASSWORD: test
+        run: |
+          docker run -d --name pg -e POSTGRES_PASSWORD="$PG_PASSWORD" -e POSTGRES_DB=layerfs -p 127.0.0.1:5432:5432 postgres:17
+          for _ in $(seq 60); do docker exec pg pg_isready -q -h 127.0.0.1 -U postgres && break; sleep 1; done
+          tests/shared-store.sh "$RUNNER_TEMP/layerfs/bin"

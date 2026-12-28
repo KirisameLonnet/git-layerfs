@@ -14,8 +14,14 @@ use crate::{Result, git};
 /// The most worktrees one repository's daemon holds. LayerFS allows no more, and its own
 /// default is 16.
 const WORKSPACES: &str = "256";
-/// The one project of each repository's Store.
+/// The one project of a Store that only one repository has.
 const PROJECT: &str = "repo";
+/// The machine LayerFS calls this computer.
+const MACHINE: &str = if cfg!(target_os = "macos") {
+    "macos-host"
+} else {
+    "linux-host"
+};
 /// How long `compact` waits for a daemon that is ending.
 const COMPACT_WAIT: Duration = Duration::from_secs(3);
 
@@ -40,14 +46,13 @@ pub struct LayerFs {
     build: Option<PathBuf>,
     /// Folder of this tool: the LayerFS root, and the list of repositories.
     root: PathBuf,
+    /// Store for the projects of new repositories; each gets one of its own without it.
+    store: Option<String>,
 }
 
 impl LayerFs {
-    /// Settings from Git config: `layerfs.program`, `layerfs.build` and `layerfs.root`.
+    /// Settings from Git config, all named `layerfs.*`.
     pub fn from_config() -> Result<Self> {
-        if !cfg!(target_os = "linux") {
-            return Err("only Linux is supported".to_owned());
-        }
         let root = match git::config_path("layerfs.root") {
             Some(root) => root,
             None => std::env::var_os("XDG_DATA_HOME")
@@ -61,6 +66,7 @@ impl LayerFs {
             program: git::config_path("layerfs.program").unwrap_or_else(|| "layerfs".into()),
             build: git::config_path("layerfs.build"),
             root,
+            store: git::config("layerfs.store", &[]),
         })
     }
 
@@ -86,14 +92,23 @@ impl LayerFs {
     /// starts it, so it would end, with every uncommitted change, when the service that called
     /// Git restarts. A scope of its own keeps it apart from the caller.
     fn call_in_scope(&self, arguments: &[&str]) -> Answer {
+        self.answer(self.scoped(), arguments)
+    }
+
+    /// `layerfs` in a scope of its own, where there is a systemd that makes one.
+    fn scoped(&self) -> Command {
         // systemd-run replaces `$NAME` in the arguments, also in a path. The versions without
         // the option that stops it do not do so for a scope.
-        for literal in [&["--expand-environment=no"][..], &[]] {
+        let literals: &[&[&str]] = match cfg!(target_os = "linux") {
+            true => &[&["--expand-environment=no"], &[]],
+            false => &[],
+        };
+        for literal in literals {
             let scope = || {
                 let mut command = Command::new("systemd-run");
                 command
                     .args(["--user", "--scope", "--quiet", "--collect"])
-                    .args(literal)
+                    .args(*literal)
                     .arg("--")
                     .stdin(Stdio::null());
                 command
@@ -102,10 +117,31 @@ impl LayerFs {
             if works.is_ok_and(|output| output.status.success()) {
                 let mut command = scope();
                 command.arg(&self.program);
-                return self.answer(command, arguments);
+                return command;
             }
         }
-        self.call(arguments)
+        Command::new(&self.program)
+    }
+
+    /// Run any call of `layerfs` on the home of this tool, with the input and output of this
+    /// program, and end with its exit code.
+    pub fn pass_through(&self, arguments: &[String]) -> Result<()> {
+        self.prepare_home()?;
+        let family = arguments.first().map(String::as_str);
+        let program = match family {
+            // These can start a daemon.
+            Some("workspace" | "sandbox" | "machine") => self.scoped(),
+            _ => Command::new(&self.program),
+        };
+        let mut command = self.command(program);
+        let here = std::env::current_dir().map_err(|error| format!("this folder: {error}"))?;
+        let status = command
+            .args(arguments)
+            .current_dir(here)
+            .stdin(Stdio::inherit())
+            .status()
+            .map_err(|error| format!("cannot run {}: {error}", self.program.display()))?;
+        std::process::exit(status.code().unwrap_or(1));
     }
 
     fn answer(&self, program: Command, arguments: &[&str]) -> Answer {
@@ -146,25 +182,25 @@ impl LayerFs {
     /// Create the LayerFS home if there is none, remember the repository at `common`, and return
     /// the home's name.
     pub fn prepare(&self, common: &Path) -> Result<String> {
+        let _lock = self.prepare_home()?;
+        self.remember(common)?;
+        self.home().ok_or("the LayerFS home has no name".to_owned())
+    }
+
+    /// Create the LayerFS home if there is none. Answers the lock of the folder it is in.
+    fn prepare_home(&self) -> Result<File> {
         fs::create_dir_all(&self.root)
             .map_err(|error| format!("{}: {error}", self.root.display()))?;
-        let _lock = lock(&self.root.join("lock"))?;
+        let lock = lock(&self.root.join("lock"))?;
         if self.home().is_none() {
             let layerfs = self.root.join("layerfs");
             fs::create_dir_all(&layerfs)
                 .map_err(|error| format!("{}: {error}", layerfs.display()))?;
             self.call(&["home", "init"])?;
-            self.call(&[
-                "machine",
-                "update",
-                "linux-host",
-                "--workspaces",
-                WORKSPACES,
-            ])?;
+            self.call(&["machine", "update", MACHINE, "--workspaces", WORKSPACES])?;
             write(&self.root.join("home-id"), unique("home").as_bytes())?;
         }
-        self.remember(common)?;
-        self.home().ok_or("the LayerFS home has no name".to_owned())
+        Ok(lock)
     }
 
     /// Put the repository at `common` on the list for `mount --all`.
@@ -192,17 +228,35 @@ impl LayerFs {
         }
     }
 
-    /// Create `store` with one empty project.
-    pub fn create_store(&self, store: &str) -> Result<()> {
-        let empty = self.root.join(format!("empty-{store}"));
+    /// Create an empty project with the new name `name`, and answer what `store` is in the other
+    /// calls: `name`, for a Store of its own, or `<store>/<name>` in the one of `layerfs.store`.
+    pub fn create_store(&self, name: &str) -> Result<String> {
+        let store = match &self.store {
+            Some(shared) => format!("{shared}/{name}"),
+            None => name.to_owned(),
+        };
+        let empty = self.root.join(format!("empty-{name}"));
         fs::create_dir_all(&empty).map_err(|error| format!("{}: {error}", empty.display()))?;
-        let created = self.call(&["store", "create", store]).and_then(|_| {
+        let made = match &self.store {
+            Some(shared) => self.attach(shared),
+            None => self.call(&["store", "create", name]),
+        };
+        let created = made.and_then(|_| {
             let folder = empty.to_string_lossy();
-            self.call(&["project", "init", &project(store), &folder])
+            self.call(&["project", "init", &project(&store), &folder])
         });
         let _ = fs::remove_dir(&empty);
         created?;
-        Ok(())
+        Ok(store)
+    }
+
+    /// Let this computer mount the Branches of `store`. Only a PostgreSQL Store asks for it.
+    fn attach(&self, store: &str) -> Answer {
+        let found = self.call(&["store", "get", store])?;
+        match found["engine"].as_str() {
+            Some("postgresql") => self.call(&["store", "attach", store, "--machine", MACHINE]),
+            _ => Ok(found),
+        }
     }
 
     pub fn fork(&self, store: &str, branch: &str, from: &str) -> Result<()> {
@@ -247,22 +301,22 @@ impl LayerFs {
         }
     }
 
-    /// Mount `branch` at the empty folder `path` as the Workspace `name`, with the kernel's
-    /// write cache on.
-    pub fn mount(&self, store: &str, branch: &str, name: &str, path: &Path) -> Result<()> {
+    /// Mount `branch` at the empty folder `path` as the Workspace of the same name, with the kernel's
+    /// write cache on. LayerFS takes no option for that on macOS, where it always is.
+    /// Other users may enter it if the repository at `common` says so.
+    pub fn mount(&self, common: &Path, store: &str, branch: &str, path: &Path) -> Result<()> {
         let path = path.to_str().ok_or("the worktree's path is not UTF-8")?;
-        self.call_in_scope(&[
-            "workspace",
-            "mount",
-            &project(store),
-            branch,
-            "--host",
-            "--path",
-            path,
-            "--name",
-            name,
-            "--writeback",
-        ])?;
+        let project = project(store);
+        let mut arguments = vec!["workspace", "mount", &project, branch, "--host"];
+        arguments.extend(["--path", path, "--name", branch]);
+        if cfg!(target_os = "linux") {
+            arguments.push("--writeback");
+        }
+        let allow_other = ["config", "--type=bool", "--get", "layerfs.allowOther"];
+        if git::output(git::at(common), &allow_other).is_ok_and(|value| value == "true") {
+            arguments.push("--allow-other");
+        }
+        self.call_in_scope(&arguments)?;
         Ok(())
     }
 
@@ -377,7 +431,8 @@ impl LayerFs {
         let Some(id) = id else {
             return Ok(None);
         };
-        let dir = self.root.join("layerfs/home/sandbox/host/kept").join(store);
+        let kept = self.root.join("layerfs/home/sandbox/host/kept");
+        let dir = kept.join(store_of(store));
         let db = dir.join(format!("{id}.sqlite"));
         let Ok(db_meta) = fs::symlink_metadata(&db) else {
             return Ok(None);
@@ -397,7 +452,16 @@ impl LayerFs {
     }
 }
 
+/// The LayerFS Store that has the project a repository's record calls `store`.
+pub fn store_of(store: &str) -> &str {
+    store.split('/').next().unwrap_or(store)
+}
+
+/// The LayerFS name of the project that a repository's record calls `store`.
 fn project(store: &str) -> String {
+    if store.contains('/') {
+        return store.to_owned();
+    }
     format!("{store}/{PROJECT}")
 }
 

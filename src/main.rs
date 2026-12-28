@@ -23,7 +23,8 @@ usage: git layerfs add [-f] [-d] [-q] [-b <branch> | -B <branch>] [--[no-]track]
    or: git layerfs mount (--all | <worktree>)
    or: git layerfs warm [<worktree>]
    or: git layerfs sync [--all | <worktree>] [--min-mb <MiB>] [--idle <seconds>]
-   or: git layerfs gc [--all]";
+   or: git layerfs gc [--all]
+   or: git layerfs fs <any call of layerfs>";
 
 fn main() -> ExitCode {
     let mut arguments = Vec::new();
@@ -46,6 +47,7 @@ fn main() -> ExitCode {
         "warm" => args::Warm::parse(rest).and_then(|warm| upkeep::warm(&warm)),
         "sync" => args::Sync::parse(rest).and_then(|sync| upkeep::sync(&sync)),
         "gc" => args::Gc::parse(rest).and_then(|gc| upkeep::gc(&gc)),
+        "fs" => layerfs::LayerFs::from_config().and_then(|it| it.pass_through(rest)),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             Ok(())

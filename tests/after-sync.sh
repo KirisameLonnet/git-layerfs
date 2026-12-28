@@ -83,7 +83,7 @@ if [ "$keeps" = 0 ]; then no "mount fails" env PATH="$work/shim:$PATH" git-layer
 ok "the next one works" git layerfs mount "$w"; is "nothing looks reverted" "$(cat "$w/a") $(status)" "two "; ok "Git is not locked" git -C "$w" add a; end
 
 echo "-- a sync after the mount was detached by hand"
-begin l3; ok "sync" git layerfs sync "$w"; echo mine > "$w/b"; sync "$w/b"; fusermount3 -u "$w"; no "mount is refused while the daemon runs" git layerfs mount "$w"; crash
+begin l3; ok "sync" git layerfs sync "$w"; echo mine > "$w/b"; sync "$w/b"; unmount "$w"; no "mount is refused while the daemon runs" git layerfs mount "$w"; crash
 ok "sync" git layerfs sync "$w"; crash; is "it has the change" "$(cat "$w/b") $(cat "$w/target/x")" "mine built"; end
 
 echo "-- things Git does not add"
@@ -115,8 +115,8 @@ ok "mount" git layerfs mount "$w"; is "the files" "$(cat "$w/a")" mine; commits 
 
 echo "-- a sync without changes"
 begin s5; ok "sync" git layerfs sync "$w"
-head_of() { LAYERFS_ROOT="$work/data/layerfs" LAYERFS_BUILD="$work/build" LAYERFS_CALLER=test "$bin/layerfs" workspace status "host:$(sed -n 's/.*"branch": "\(.*\)".*/\1/p' "$(git_dir "$w")/layerfs.json")" --detail --json | grep -o '"branch_head":"[^"]*"'; }
-before=$(head_of); ok "sync again" git layerfs sync "$w"; is "it makes no LayerFS commit" "$(head_of)" "$before"
+head_of() { git layerfs fs workspace status "host:$(sed -n 's/.*"branch": "\(.*\)".*/\1/p' "$(git_dir "$w")/layerfs.json")" --detail --json | grep -o '"branch_head":"[^"]*"'; }
+before=$(head_of); ok "there is a head" test -n "$before"; ok "sync again" git layerfs sync "$w"; is "it makes no LayerFS commit" "$(head_of)" "$before"
 echo two > "$w/a"; ok "sync" git layerfs sync "$w"; commits second; ok "sync after a Git commit of the same files" git layerfs sync "$w"
 echo later > "$w/target/x"; crash; is "the files" "$(cat "$w/a" "$w/target/x" | xargs) $(status)" "$(either "two later " "two built ")"; end
 
@@ -162,7 +162,7 @@ echo "-- warm"
 begin w1; git init -q "$w/nested"; echo n > "$w/nested/n"
 for when in "after branch fork" "after workspace mount" "after workspace commit" "after workspace unmount"; do
   dies "$when" git layerfs warm "$w"; ok "prune cleans up" git layerfs prune
-  is "nothing is left" "$(find .git/layerfs -name 'warm*' | wc -l) $(mounts)" "0 1"
+  is "nothing is left" "$(find .git/layerfs -name 'warm*' | wc -l | xargs) $(mounts)" "0 1"
 done
 ok "warm" git layerfs warm "$w"; ok "add" git layerfs add "$work/n" -b w2
 is "it has the build output and is clean" "$(cat "$work/n/target/x") $(git -C "$work/n" status --porcelain)" "built "

@@ -12,7 +12,7 @@ git commit -qm "add gitignore and lib"
 echo "-- warm target/ sharing"
 ok "add w1" git layerfs add "$work/w1" -b b1
 mkdir -p "$work/w1/target/debug"
-dd if=/dev/urandom of="$work/w1/target/debug/artifact.bin" bs=1M count=8 status=none
+dd if=/dev/urandom of="$work/w1/target/debug/artifact.bin" bs=1048576 count=8 status=none
 printf 'pub fn v() -> u32 { 999 }\n' > "$work/w1/lib.rs"
 printf 'junk\n' > "$work/w1/untracked.tmp"
 
@@ -28,10 +28,10 @@ is "w2 git status is clean" "$(git -C "$work/w2" status --porcelain)" ""
 
 echo "-- sync and online overlay shrink"
 overlay_bytes() {
-  find "$work/data/layerfs/home/sandbox/host/kept" -type f \( -name '*.sqlite' -o -name '*.sqlite-wal' \) -printf '%s\n' 2>/dev/null \
+  find "$work/data/layerfs/home/sandbox/host/kept" -type f \( -name '*.sqlite' -o -name '*.sqlite-wal' \) -exec sh -c 'wc -c < "$1"' sh {} \; 2>/dev/null \
     | awk '{s+=$1} END{print s+0}'
 }
-dd if=/dev/urandom of="$work/w2/target/debug/delta1.bin" bs=1M count=12 status=none
+dd if=/dev/urandom of="$work/w2/target/debug/delta1.bin" bs=1048576 count=12 status=none
 if [ "$keeps" = 1 ]; then
   ok "sync skipped when below --min-mb" git layerfs sync "$work/w2" --min-mb 9999
 else
@@ -52,23 +52,23 @@ if [ "$keeps" = 1 ]; then
   done
   ok "overlay shrank online after sync (before=$before, now=$now)" test "$shrunk" = 1
 fi
-is "w2 file size intact after sync" "$(stat -c '%s' "$work/w2/target/debug/delta1.bin")" "12582912"
+is "w2 file size intact after sync" "$(size "$work/w2/target/debug/delta1.bin")" "12582912"
 
 echo "-- gc squashes history, compacts Store, and remounts"
 for _ in 2 3; do
-  dd if=/dev/urandom of="$work/w2/target/debug/delta1.bin" bs=1M count=12 status=none
+  dd if=/dev/urandom of="$work/w2/target/debug/delta1.bin" bs=1048576 count=12 status=none
   ok "sync w2 round" git layerfs sync "$work/w2"
 done
 final_hash=$(sha256sum "$work/w2/target/debug/delta1.bin" | awk '{print $1}')
 store_file=$(find "$work/data/layerfs/home/store" -name 'store.sqlite' | head -n 1)
-store_before=$(stat -c '%s' "$store_file")
+store_before=$(size "$store_file")
 
 ok "gc repo" git layerfs gc
-ok "w1 still mounted after gc" mountpoint -q "$work/w1"
-ok "w2 still mounted after gc" mountpoint -q "$work/w2"
+ok "w1 still mounted after gc" is_mounted "$work/w1"
+ok "w2 still mounted after gc" is_mounted "$work/w2"
 is "w2 latest data intact after gc" "$(sha256sum "$work/w2/target/debug/delta1.bin" | awk '{print $1}')" "$final_hash"
 ok "w1 dirty edit intact after gc" grep -q "999" "$work/w1/lib.rs"
 if [ "$keeps" = 1 ]; then
-  store_after=$(stat -c '%s' "$store_file")
+  store_after=$(size "$store_file")
   ok "store shrank after gc compaction (before=$store_before, after=$store_after)" test "$store_after" -lt "$store_before"
 fi

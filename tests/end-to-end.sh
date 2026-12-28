@@ -15,7 +15,7 @@ ok "add with the path before the options" git layerfs add "$w1" -b one --no-trac
 is "its files are a clean checkout" "$(git -C "$w1" status --porcelain; ls "$w1" | xargs)" "c dir run"
 is "its branch" "$(git -C "$w1" branch --show-current)" one
 is "the post-checkout hook ran" "$(cat "$work/hook")" "$(printf '0%.0s' {1..40}) $(git rev-parse main) 1"
-is "nothing follows on standard output" "$(git layerfs add "$work/w t/quiet" 2>/dev/null | wc -c)" 0
+is "nothing follows on standard output" "$(git layerfs add "$work/w t/quiet" 2>/dev/null | wc -c | xargs)" 0
 ok "add from an older commit, detached" git layerfs add --detach "$w2" main~1
 is "files deleted since are back" "$(git -C "$w2" status --porcelain; ls "$w2" | xargs) $(readlink "$w2/link")" "b dir link run b"
 ok "the executable bit is kept" test -x "$w2/run"
@@ -46,7 +46,7 @@ no "prune reports a mount that moved" git layerfs prune
 is "the moved mount keeps its files" "$(cat "$work/trash/m/new")$(registered "$work/super/m")" precious1
 mv "$work/trash" "$work/super"
 ok "remove --force" git layerfs remove "$work/super/m" --force
-is "its folder and registration are gone" "$(ls "$work/super" | wc -l)$(registered "$work/super/m")" 00
+is "its folder and registration are gone" "$(ls "$work/super" | wc -l | xargs)$(registered "$work/super/m")" 00
 ok "the same path and branch can be used again" git layerfs add "$work/super/m" member
 ok "remove of a clean worktree" git layerfs remove "$work/super/m"
 ok "an ordinary worktree is added" git worktree add "$work/plain" -b plain
@@ -61,21 +61,21 @@ if [ "$keeps" = 1 ]; then
   is "all work is there" "$(cat "$w1/c" "$w1/dir/a" | xargs) $(git -C "$w1" status --porcelain | xargs)" "changed lost M dir/a A s"
   git -C "$w1" reset -q --hard
 else
-  is "committed work is there, and the state is clean" "$(cat "$w1/c") $(git -C "$w1" status --porcelain | wc -l)" "changed 0"
+  is "committed work is there, and the state is clean" "$(cat "$w1/c") $(git -C "$w1" status --porcelain | wc -l | xargs)" "changed 0"
   ok "the staged file can still be read from the old index" env GIT_INDEX_FILE="$(echo "$(git_dir "$w1")"/before-mount-*/index)" git -C "$w1" cat-file -e :s
 fi
 ok "mount --all again changes nothing" git layerfs mount --all
 kill_daemons
 ok "remove --force of a dead worktree" git layerfs remove --force "$w2"
-ok "mount of one worktree, from another folder" env -C / git layerfs mount "$w1"
-rmdir "$work/w t/quiet" 2>/dev/null || fusermount3 -uz "$work/w t/quiet"; rmdir "$work/w t/quiet" 2>/dev/null
+ok "mount of one worktree, from another folder" sh -c 'cd / && exec git layerfs mount "$1"' sh "$w1"
+rmdir "$work/w t/quiet" 2>/dev/null || detach "$work/w t/quiet"; rmdir "$work/w t/quiet" 2>/dev/null
 ok "prune passes a worktree whose folder is gone" git layerfs prune
 is "it is kept, unless LayerFS has nothing of it" "$(registered "$work/w t/quiet")$(grep -c "files are still in LayerFS" "$work/log")" "$([ "$keeps" = 1 ] && echo 11 || echo 00)"
 git layerfs remove --force "$work/w t/quiet" 2>/dev/null
 is "it is no longer registered" "$(registered "$work/w t/quiet")" 0
 
 echo "-- unmounted by hand while the daemon runs"
-echo kept > "$w1/new"; sync "$w1/new"; fusermount3 -u "$w1"
+echo kept > "$w1/new"; sync "$w1/new"; unmount "$w1"
 no "mount says why it cannot mount" git layerfs mount "$w1"
 is "and names the reason" "$(grep -c "changes are saved" "$work/log")" 1
 kill_daemons

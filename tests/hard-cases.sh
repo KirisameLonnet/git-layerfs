@@ -40,7 +40,7 @@ touch "$(git_dir "$w")/index.lock"; kill_daemons
 ok "a lock left by a killed git is moved away" git layerfs mount "$w"
 is "HEAD's files" "$(cat "$w/a") $(git -C "$w" status --porcelain)" "two "
 is "Git works in it" "$(git -C "$w" add a 2>&1)" ""
-echo three > "$w/a"; sync "$w/a"; fusermount3 -u "$w"
+echo three > "$w/a"; sync "$w/a"; unmount "$w"
 dies "after workspace commit" git layerfs mount "$w"
 kill_daemons; ok "mount brings back the saved change" git layerfs mount "$w"
 is "the change" "$(cat "$w/a")" three
@@ -76,7 +76,7 @@ is "it is registered" "$(registered "$work/super/m")" 1
 no "so does remove --force" git layerfs remove --force "$work/super/m"
 mv "$work/trash" "$work/super"; ok "back in place it can be removed" git layerfs remove --force "$work/super/m"
 printf '#!/bin/sh\ngit layerfs prune && touch "%s/hook"\n' "$work" > .git/hooks/post-checkout; chmod +x .git/hooks/post-checkout
-ok "a hook can call git layerfs" timeout 20 git layerfs add "$work/hooked"
+ok "a hook can call git layerfs" perl -e 'alarm shift; exec @ARGV' 20 git layerfs add "$work/hooked"
 ok "and did" test -e "$work/hook"; rm .git/hooks/post-checkout
 
 echo "-- conversion"
@@ -97,7 +97,7 @@ cp -r "$work/moved" "$work/copy"
 is "a copy does not touch the worktrees of the original" "$(cat "$work/other/mine")" mine
 ok "mount in the original still works" git layerfs mount "$work/other"
 is "its file" "$(cat "$work/other/mine")" mine
-kill_daemons; for m in other lf crlf hooked; do fusermount3 -uz "$work/$m"; done; rm -rf "$work/data"
+kill_daemons; for m in other lf crlf hooked; do detach "$work/$m"; done; rm -rf "$work/data"
 ok "add after the LayerFS data was deleted" git layerfs add "$work/fresh"
 no "mount says that the old data is gone" git layerfs mount "$work/other"
 ok "remove --force of a worktree without data" git layerfs remove --force "$work/other"

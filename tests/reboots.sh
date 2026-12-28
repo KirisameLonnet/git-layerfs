@@ -38,7 +38,7 @@ ok "then one works" git layerfs mount "$w"; is "the work" "$(work_of)" "$want"
 end
 
 echo "-- detached by hand, used after a mount that was cut off"
-begin r4; sync "$w/new"; fusermount3 -u "$w"
+begin r4; sync "$w/new"; unmount "$w"
 no "mount is refused while the daemon runs" git layerfs mount "$w"; kill_daemons
 FAIL="workspace commit" no "the saved files are mounted, and the command is cut off" git layerfs mount "$w"
 echo later > "$w/new"; reboot
@@ -48,7 +48,7 @@ is "the change that was saved is there" "$(cat "$w/a")" changed
 end
 
 echo "-- detached by hand, then removed"
-begin r5; sync "$w/new"; fusermount3 -u "$w"
+begin r5; sync "$w/new"; unmount "$w"
 ok "remove --force while the daemon runs" git layerfs remove --force "$w"
 is "it is gone" "$(registered "$w")$([ -e "$w" ] && echo folder)" 0
 kill_daemons; git layerfs add "$w" -b r6 2>/dev/null; ok "the path can be used again" git layerfs remove "$w"
@@ -74,4 +74,4 @@ ok "a dollar in the path" git layerfs add "$work/\${HOME}\$\$x" -b dollar
 is "is only a dollar" "$(cat "$work/\${HOME}\$\$x/a")" one
 mkdir -p "$work/config/git"; export XDG_CONFIG_HOME="$work/config"; echo '* text eol=crlf' > "$work/config/git/attributes"
 ok "add under the user's own attributes" git layerfs add "$work/crlf" -b crlf
-is "the files are converted" "$(wc -c < "$work/crlf/a")" 5
+is "the files are converted" "$(size "$work/crlf/a")" 5

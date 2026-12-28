@@ -4,13 +4,14 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::args;
-use crate::layerfs::{LayerFs, unique};
+use crate::layerfs::{LayerFs, store_of, unique};
 use crate::mounts::{self, State};
-use crate::repo::{Files, Repo, STAGING, Worktree, copy_index};
+use crate::repo::{Files, Repo, STAGING, Worktree, copy_index, store_at};
 use crate::worktree::{PLAIN_INDEX, git_state, is_sparse, mount_one};
 use crate::{Result, git};
 
@@ -59,7 +60,7 @@ fn clean_copy(
 ) -> Result<()> {
     let store = &worktree.record.store;
     layerfs.fork_shallow(store, staging, &worktree.record.branch)?;
-    layerfs.mount(store, staging, staging, folder)?;
+    layerfs.mount(&worktree.record.common, store, staging, folder)?;
     let pointer = folder.join(".git");
     match fs::remove_file(&pointer) {
         Err(error) if error.kind() != ErrorKind::NotFound => {
@@ -213,32 +214,90 @@ fn is_ready(layerfs: &LayerFs, worktree: &Worktree) -> Result<bool> {
 /// Give back the space of old build output and removed worktrees.
 pub fn gc(gc: &args::Gc) -> Result<()> {
     let layerfs = LayerFs::from_config()?;
-    let mut repositories = vec![];
-    if gc.all {
-        repositories.extend(layerfs.repositories()?.into_iter().filter(|it| it.is_dir()));
-    } else {
-        repositories.push(git::common_dir()?);
-    }
+    let known = distinct(
+        layerfs
+            .repositories()?
+            .into_iter()
+            .chain(git::common_dir().ok()),
+    );
+    let wanted = match gc.all {
+        true => known.clone(),
+        false => vec![git::common_dir()?],
+    };
+    let mut stores = Vec::<String>::new();
     let mut failed = 0_usize;
-    for common in repositories {
-        if let Err(error) = gc_repo(&layerfs, common.clone()) {
-            eprintln!("git-layerfs: {}: {error}", common.display());
-            failed += 1;
+    let mut report = |what: &str, error: String| {
+        eprintln!("git-layerfs: {what}: {error}");
+        failed += 1;
+    };
+    for common in wanted {
+        match store_at(&common, &layerfs) {
+            Ok(Some(store)) => stores.push(store_of(&store).to_owned()),
+            Ok(None) => {}
+            Err(error) => report(&common.display().to_string(), error),
+        }
+    }
+    stores.sort();
+    stores.dedup();
+    for store in stores {
+        if let Err(error) = gc_store(&layerfs, &store, &known) {
+            report(&store, error);
         }
     }
     match failed {
         0 => Ok(()),
-        count => Err(format!("gc failed in {count} of the repositories")),
+        count => Err(format!("gc failed for {count}")),
     }
 }
 
-fn gc_repo(layerfs: &LayerFs, common: PathBuf) -> Result<()> {
-    let repo = Repo::open(common)?;
-    let Some(store) = repo.existing_store(layerfs)? else {
-        return Ok(());
+/// The folders among `paths` that exist, each once however many paths lead to it: a command that
+/// locked one twice would wait for itself. The order is the same in every command, because `gc`
+/// locks several.
+fn distinct(paths: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut found = paths
+        .filter_map(|path| {
+            let path = path.canonicalize().ok()?;
+            let folder = path.metadata().ok().filter(fs::Metadata::is_dir)?;
+            Some(((folder.dev(), folder.ino()), path))
+        })
+        .collect::<Vec<_>>();
+    found.sort();
+    found.dedup_by_key(|(folder, _)| *folder);
+    found.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Compact `store`, with the worktrees of all `repositories` that use it unmounted meanwhile.
+fn gc_store(layerfs: &LayerFs, store: &str, repositories: &[PathBuf]) -> Result<()> {
+    let mut repos = Vec::new();
+    let uses = |common: &Path| match store_at(common, layerfs) {
+        Ok(used) => used.is_some_and(|used| store_of(&used) == store),
+        // Had it worktrees mounted from this Store, LayerFS would refuse to compact it.
+        Err(error) => {
+            eprintln!("git-layerfs: warning: passed over a repository: {error}");
+            false
+        }
     };
+    // Others need not be free, or in order.
+    for common in repositories.iter().filter(|common| uses(common)) {
+        let repo = Repo::open(common.clone())?;
+        let used = repo.existing_store(layerfs)?;
+        if let Some(used) = used.filter(|used| store_of(used) == store) {
+            repos.push((repo, used));
+        }
+    }
     let mut unmounted = Vec::new();
-    let done = collect(layerfs, &repo, &store, &mut unmounted);
+    let done = repos
+        .iter()
+        .try_fold(0, |busy, (repo, used)| {
+            Ok(busy + collect(layerfs, repo, used, &mut unmounted)?)
+        })
+        .and_then(|busy| match busy {
+            0 => layerfs.compact(store),
+            busy => Err(format!(
+                "{busy} worktrees are in use or not mounted properly, so the Store was not \
+                 compacted; end the programs in them, or run `git layerfs mount --all`"
+            )),
+        });
     // Whatever failed, the user gets every worktree back.
     let mut failed = 0_usize;
     for worktree in unmounted {
@@ -255,13 +314,13 @@ fn gc_repo(layerfs: &LayerFs, common: PathBuf) -> Result<()> {
     }
 }
 
-/// Unmount the worktrees, noting them in `unmounted`, and compact the Store.
+/// Unmount the worktrees of `repo`, noting them in `unmounted`, and answer how many are busy.
 fn collect(
     layerfs: &LayerFs,
     repo: &Repo,
     store: &str,
     unmounted: &mut Vec<Worktree>,
-) -> Result<()> {
+) -> Result<usize> {
     let mut busy = 0_usize;
     let shallow = layerfs.forks_shallow();
     for mut worktree in repo.worktrees()? {
@@ -289,14 +348,7 @@ fn collect(
         squashed?;
     }
     repo.drop_held_branches(layerfs)?;
-    if busy > 0 {
-        return Err(format!(
-            "{busy} worktrees are in use or not mounted properly, so the Store was not compacted; \
-             end the programs in them, or run `git layerfs mount --all`"
-        ));
-    }
-    layerfs.compact(store)?;
-    Ok(())
+    Ok(busy)
 }
 
 /// Unmount a worktree with all its files committed. Answers whether it was mounted, or `None`

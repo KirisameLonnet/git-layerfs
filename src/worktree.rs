@@ -812,12 +812,13 @@ fn save_detached(layerfs: &LayerFs, worktree: &mut Worktree) -> Result<()> {
 /// Mount the worktree's Branch at its folder.
 fn mount_files(layerfs: &LayerFs, worktree: &mut Worktree) -> Result<()> {
     let Record {
+        common,
         store,
         branch,
         path,
         ..
     } = &worktree.record;
-    layerfs.mount(store, branch, branch, path)?;
+    layerfs.mount(common, store, branch, path)?;
     worktree.record.device = mounts::device(path)?;
     worktree.save()
 }

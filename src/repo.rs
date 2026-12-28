@@ -4,6 +4,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -256,7 +257,7 @@ impl Repo {
     /// Whether a record that names `common` is this repository's. A moved repository keeps its
     /// records. In a copy they are the original's, which is still there.
     fn is_ours(&self, common: &Path) -> bool {
-        common == self.common || !common.exists()
+        is_of(common, &self.common)
     }
 
     /// This repository's LayerFS home and Store, created at first use.
@@ -266,13 +267,13 @@ impl Repo {
         let known = load::<StoreRecord>(&path)?
             .filter(|known| known.home == home && self.is_ours(&known.common));
         let new = known.is_none();
-        let store = match known {
+        let mut store = match known {
             Some(known) if known.common == self.common => return Ok((home, known.store)),
             Some(known) => known.store,
             None => unique("r"),
         };
         if new {
-            layerfs.create_store(&store)?;
+            store = layerfs.create_store(&store)?;
             let _ = fs::remove_file(self.folder.join("base.json"));
         }
         let record = StoreRecord {
@@ -320,12 +321,7 @@ impl Repo {
 
     /// The Store already recorded for this repository in the current LayerFS home, if any.
     pub fn existing_store(&self, layerfs: &LayerFs) -> Result<Option<String>> {
-        let Some(home) = layerfs.home() else {
-            return Ok(None);
-        };
-        let known = load::<StoreRecord>(&self.folder.join("store.json"))?
-            .filter(|known| known.home == home && self.is_ours(&known.common));
-        Ok(known.map(|known| known.store))
+        store_at(&self.common, layerfs)
     }
 
     pub fn base_index(&self, base: &Base) -> PathBuf {
@@ -526,11 +522,15 @@ impl Repo {
 
     /// The worktree at `path`, which need not exist.
     pub fn worktree(&self, path: &str) -> Result<Option<Worktree>> {
-        let paths = candidates(path);
-        Ok(self
-            .worktrees()?
-            .into_iter()
-            .find(|worktree| paths.contains(&worktree.record.path)))
+        let mut worktrees = self.worktrees()?;
+        let mut find = |path: Option<PathBuf>| {
+            let at = worktrees
+                .iter()
+                .position(|it| Some(&it.record.path) == path.as_ref())?;
+            Some(worktrees.swap_remove(at))
+        };
+        // Resolving the path itself uses the mount, which is slow on macOS if it is dead.
+        Ok(find(in_resolved_parent(path)).or_else(|| find(Path::new(path).canonicalize().ok())))
     }
 
     /// Folders registered by an `add` that was killed before it wrote the worktree's record.
@@ -567,21 +567,41 @@ impl Repo {
     }
 }
 
+/// Whether a record that names `known` is that of the repository at `common`; see
+/// [`Repo::is_ours`]. After a move there can be a link at the old place.
+fn is_of(known: &Path, common: &Path) -> bool {
+    let folder = |path: &Path| path.metadata().ok().map(|it| (it.dev(), it.ino()));
+    known == common || folder(known).is_none_or(|known| Some(known) == folder(common))
+}
+
+/// [`Repo::existing_store`] of the repository at `common`, without waiting for its lock.
+pub fn store_at(common: &Path, layerfs: &LayerFs) -> Result<Option<String>> {
+    let Some(home) = layerfs.home() else {
+        return Ok(None);
+    };
+    let known = load::<StoreRecord>(&common.join("layerfs/store.json"))?
+        .filter(|known| known.home == home && is_of(&known.common, common));
+    Ok(known.map(|known| known.store))
+}
+
 /// The paths that `path` can mean in a record: with every link resolved, and with only its
 /// parent resolved, for a folder that is missing or a mount that only answers errors.
 pub fn candidates(path: &str) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    found.extend(Path::new(path).canonicalize().ok());
-    if let Ok(absolute) = std::path::absolute(path)
-        && let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name())
-    {
-        // The parent is gone too when a folder of several worktrees was moved.
-        found.push(match parent.canonicalize() {
-            Ok(parent) => parent.join(name),
-            Err(_) => absolute.clone(),
-        });
-    }
-    found
+    let resolved = Path::new(path).canonicalize().ok();
+    resolved
+        .into_iter()
+        .chain(in_resolved_parent(path))
+        .collect()
+}
+
+fn in_resolved_parent(path: &str) -> Option<PathBuf> {
+    let absolute = std::path::absolute(path).ok()?;
+    let name = absolute.file_name()?;
+    // The parent is gone too when a folder of several worktrees was moved.
+    Some(match absolute.parent()?.canonicalize() {
+        Ok(parent) => parent.join(name),
+        Err(_) => absolute,
+    })
 }
 
 fn name_of(time: SystemTime) -> String {

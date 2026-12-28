@@ -9,11 +9,17 @@ It is useful when you keep many worktrees of one repository, for example one for
 > [!WARNING]
 > **Uncommitted files are lost when the LayerFS daemon ends, also at a reboot.** No released LayerFS keeps them. What you committed with Git is safe. `git layerfs mount` then gives you the files of the last `git layerfs sync`, or a fresh checkout of HEAD; see [After a reboot](#after-a-reboot).
 
-This is an early version. Linux only.
+This is an early version. It runs where LayerFS mounts folders:
+
+| System | How LayerFS mounts | Tested |
+|---|---|---|
+| Linux, x86_64 and arm64 | FUSE | in CI |
+| macOS, Apple silicon and Intel | NFS on this computer | in CI |
+| Windows, inside WSL2 | FUSE, as on Linux | not yet |
 
 ## Install
 
-You need Git 2.36 or newer, FUSE 3 (`fusermount3`), Rust 1.89 or newer, and [LayerFS](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/install/README.md) 2.0.1.
+You need Git 2.36 or newer, Rust 1.89 or newer, FUSE 3 (`fusermount3`) on Linux, and [LayerFS](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/install/README.md) 2.0.1.
 
 ```bash
 cargo install --git https://github.com/KirisameLonnet/git-layerfs
@@ -26,6 +32,8 @@ Settings, all optional:
 | `layerfs.program` | The `layerfs` program | the one on your `PATH` |
 | `layerfs.build` | `LAYERFS_BUILD`, for a LayerFS you built yourself | not set |
 | `layerfs.root` | Folder for the LayerFS data and the list of repositories | `~/.local/share/git-layerfs` |
+| `layerfs.store` | A Store you made, for repositories that do not have one yet; see [One Store for several repositories](#one-store-for-several-repositories) | a SQLite Store for each repository |
+| `layerfs.allowOther` | `true` lets other users enter the worktrees, as Windows programs do through `\\wsl.localhost` on WSL2. Linux only; needs the line `user_allow_other` in `/etc/fuse.conf` | `false` |
 
 ## Use
 
@@ -47,8 +55,22 @@ git layerfs remove ../feature
 | `warm [<worktree>]` | Lets new worktrees start with the ignored files of this one, such as `target/` |
 | `sync [--all \| <worktree>]` | Stores the current files in LayerFS, which removes duplicates, and keeps them for the next `mount` |
 | `gc [--all]` | Gives back disk space. It unmounts the worktrees for a moment, and needs all of the repository's worktrees to be free: no program and no shell may be in them |
+| `fs <call>` | Runs any call of `layerfs` on the data of this tool, such as `git layerfs fs store list` or `git layerfs fs backup create …` |
 
 `warm` copies **every** ignored file, so also a `.env` with secrets. Run it in a worktree whose ignored files the others may have.
+
+## One Store for several repositories
+
+Files that several repositories have in common are stored once if the repositories use the same Store. It can also be a PostgreSQL database:
+
+```bash
+git layerfs fs store create shared          # SQLite, or:
+echo "$PASSWORD" | tr -d '\n' | git layerfs fs store connect shared postgresql://db.local:5432/layerfs --user layerfs --password-stdin
+
+git config --global layerfs.store shared
+```
+
+A repository keeps the Store it got at its first `add`. `gc` in one of these repositories unmounts the worktrees of all of them for a moment. Do not remove or unmount with `fs` what `git layerfs` has made.
 
 ## After a reboot
 
@@ -67,9 +89,11 @@ So a regular `git layerfs sync --all`, from a timer, limits what a crash can cos
 ## Limits
 
 - Do not unmount a worktree with `fusermount3` or `umount`, and do not delete its folder: the folder is the live mount. LayerFS cannot mount a worktree again that was unmounted by hand until its daemon ends. `git layerfs mount` then saves the changes and says so.
-- `gc` refuses for about a minute after a worktree was removed, because LayerFS 2.0.1 keeps its Store open for that long.
+- `gc` refuses for about a minute after a worktree was removed or a call changed the Store, because LayerFS 2.0.1 keeps the Store open for that long.
 - With LayerFS 2.0.1, `gc` does not give back the space of old versions of files in a worktree that still exists, only that of removed worktrees and bases.
-- One repository can have 256 mounted worktrees.
+- One Store can have 256 mounted worktrees on one computer. LayerFS allows no more.
+- On macOS, programs that use a worktree whose daemon has died wait about 8 seconds and then get an error. `git layerfs mount` does not wait.
+- Worktrees are always folders of this computer. LayerFS can also mount in Docker, Lima and Apple containers; use `git layerfs fs` for that.
 - `sync --min-mb <MiB>` and `--idle <seconds>` skip worktrees with few or recent changes. They need a LayerFS that keeps uncommitted changes in files, which no released one does.
 
 ## How it works
@@ -90,7 +114,7 @@ cargo test
 cargo build && tests/all.sh /folder/with/layerfs-and-layerfs-daemon
 ```
 
-The second one uses a real LayerFS in folders of its own, kills its daemons, and takes about 30 seconds. `KEEPS=1` is for a LayerFS that keeps uncommitted changes when its daemon dies.
+The second one uses a real LayerFS in folders of its own, kills its daemons, and takes about 80 seconds. `KEEPS=1` is for a LayerFS that keeps uncommitted changes when its daemon dies.
 
 ## License
 

@@ -129,12 +129,16 @@ pub fn common_dir() -> Result<PathBuf> {
         .map_err(|error| format!("{text}: {error}"))
 }
 
-/// A Git config value that names a path, with a leading `~` resolved.
-pub fn config_path(name: &str) -> Option<PathBuf> {
-    output(here(), &["config", "--type=path", "--get", name])
+/// A Git config value.
+pub fn config(name: &str, options: &[&str]) -> Option<String> {
+    output(here(), &[&["config"], options, &["--get", name]].concat())
         .ok()
         .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
+}
+
+/// A Git config value that names a path, with a leading `~` resolved.
+pub fn config_path(name: &str) -> Option<PathBuf> {
+    config(name, &["--type=path"]).map(PathBuf::from)
 }
 
 fn line<S: AsRef<OsStr>>(arguments: &[S]) -> String {
