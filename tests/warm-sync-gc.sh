@@ -32,7 +32,11 @@ overlay_bytes() {
     | awk '{s+=$1} END{print s+0}'
 }
 dd if=/dev/urandom of="$work/w2/target/debug/delta1.bin" bs=1M count=12 status=none
-ok "sync skipped when below --min-mb" git layerfs sync "$work/w2" --min-mb 9999
+if [ "$keeps" = 1 ]; then
+  ok "sync skipped when below --min-mb" git layerfs sync "$work/w2" --min-mb 9999
+else
+  no "sync says that it cannot tell the size" git layerfs sync "$work/w2" --min-mb 9999
+fi
 before=$(overlay_bytes)
 ok "sync w2 commits dirty overlay" git layerfs sync "$work/w2"
 if [ "$keeps" = 1 ]; then

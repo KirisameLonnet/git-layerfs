@@ -1,55 +1,97 @@
 # git-layerfs
 
-Git worktrees whose files live in [LayerFS](https://github.com/Ephemeral-AI-Lab/layerfs). Worktrees share the files they have in common, and each one stays an ordinary Git worktree: `git worktree list` shows it, and its HEAD, index and reflog are in your repository, outside LayerFS.
+Git worktrees that share their files, build output included.
 
-Linux only. It needs Git 2.36, FUSE 3 (`fusermount3`) and the `layerfs` program.
+`git layerfs add` is `git worktree add` with one difference: the files live in [LayerFS](https://github.com/Ephemeral-AI-Lab/layerfs), a file system that stores what worktrees have in common once. Each worktree stays an ordinary Git worktree: `git worktree list` shows it, and its HEAD, index and reflog are in your repository, outside LayerFS.
 
-> **Uncommitted files are safe only with a LayerFS that keeps them.** The released LayerFS 2.0.0 drops what its daemon had not committed when the daemon ends, also at a reboot. `git layerfs mount` then gives you a fresh checkout of HEAD: everything you committed with Git is there, and other changes, untracked files and build output are gone. The index of before, and the state of a merge or rebase that had stopped, are put aside in the worktree's Git directory, and the command names the folder. With our LayerFS branch `recoverable-workspaces`, `git layerfs mount` brings back the files as they were.
+It is useful when you keep many worktrees of one repository, for example one for each coding agent, and each would otherwise have its own copy of the files and of `target/` or `node_modules/`.
+
+> [!WARNING]
+> **Uncommitted files are lost when the LayerFS daemon ends, also at a reboot.** No released LayerFS keeps them. What you committed with Git is safe. `git layerfs mount` then gives you the files of the last `git layerfs sync`, or a fresh checkout of HEAD; see [After a reboot](#after-a-reboot).
+
+This is an early version. Linux only.
 
 ## Install
 
+You need Git 2.36 or newer, FUSE 3 (`fusermount3`), Rust 1.89 or newer, and [LayerFS](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/install/README.md) 2.0.1.
+
 ```bash
-cargo install --path .
-git config --global layerfs.program /path/to/layerfs   # when it is not on your PATH
-git config --global layerfs.build /path/to/build       # LAYERFS_BUILD, for a LayerFS you built yourself
+cargo install --git https://github.com/KirisameLonnet/git-layerfs
 ```
 
-## Commands
+Settings, all optional:
+
+| Git config | Meaning | Default |
+|---|---|---|
+| `layerfs.program` | The `layerfs` program | the one on your `PATH` |
+| `layerfs.build` | `LAYERFS_BUILD`, for a LayerFS you built yourself | not set |
+| `layerfs.root` | Folder for the LayerFS data and the list of repositories | `~/.local/share/git-layerfs` |
+
+## Use
+
+```bash
+git layerfs add ../feature -b feature   # a worktree, as with `git worktree add`
+cd ../feature && cargo build
+git layerfs warm                        # new worktrees start with this build output
+git layerfs add ../other -b other       # has target/ already
+git layerfs remove ../feature
+```
 
 | Command | What it does |
 |---|---|
-| `git layerfs add [-f] [-d] [-b <branch>] <path> [<commit-ish>]` | Creates a worktree. Same arguments as `git worktree add`, without `--orphan`, `--no-checkout` and `--lock` |
-| `git layerfs list` | `git worktree list` |
-| `git layerfs remove [-f] <worktree>` | Removes a worktree. Without `--force`, one with modified or untracked files or with submodules stays. One that a program is using is refused and stays whole; do not delete its folder after that, because the folder is the live mount. An ordinary worktree goes to `git worktree remove` |
-| `git layerfs prune [-n] [-v]` | Removes worktrees whose folder is gone, and what a killed `add` left. A worktree whose files may still be in LayerFS stays, for example when a parent folder was renamed: put the folder back, or use `remove --force`. It waits at most 5 seconds for another `git layerfs` command |
-| `git layerfs mount --all` | Mounts every worktree of every repository again, after a reboot |
-| `git layerfs mount <worktree>` | Mounts one |
-| `git layerfs warm [<worktree>]` | Promotes a worktree's ignored build caches (such as `target/`) and clean `HEAD` into the shared shallow base Branch so future worktrees start warm |
-| `git layerfs sync [--all \| <worktree>] [--min-mb <MiB>] [--idle <seconds>]` | Commits dirty mounted worktrees (optionally only those whose overlay grew past `--min-mb` and stayed quiet for `--idle` seconds) so LayerFS deduplicates build output and shrinks overlays online |
-| `git layerfs gc [--all]` | Commits mounted worktrees, squashes multi-commit Branch histories of idle worktrees via shallow forks, drops removed branches, compacts the Store when idle, and remounts |
+| `add [-f] [-d] [-q] [-b <branch>] <path> [<commit-ish>]` | Creates a worktree. Takes the arguments of `git worktree add`, without `--orphan`, `--no-checkout` and `--lock` |
+| `list` | `git worktree list` |
+| `remove [-f] <worktree>` | Removes a worktree. Without `--force`, one with modified or untracked files or with submodules stays. One that a program is using is refused and stays whole. An ordinary worktree goes to `git worktree remove` |
+| `prune [-n] [-v]` | Removes worktrees whose folder is gone, and what a killed command left. A worktree whose files may still be in LayerFS stays: put the folder back, or use `remove --force` |
+| `mount (--all \| <worktree>)` | Mounts every worktree of every repository again, or one, after a reboot |
+| `warm [<worktree>]` | Lets new worktrees start with the ignored files of this one, such as `target/` |
+| `sync [--all \| <worktree>]` | Stores the current files in LayerFS, which removes duplicates, and keeps them for the next `mount` |
+| `gc [--all]` | Gives back disk space. It unmounts the worktrees for a moment, and needs all of the repository's worktrees to be free: no program and no shell may be in them |
 
-Do not unmount a worktree with `fusermount3` or `umount`. LayerFS cannot mount it again until its daemon ends. If it happened, `git layerfs mount` saves the changes and says so. After `remove --force` of such a worktree, a `prune` after the daemon has ended deletes its data.
+`warm` copies **every** ignored file, so also a `.env` with secrets. Run it in a worktree whose ignored files the others may have.
 
-`git worktree remove` and `git worktree prune` leave these worktrees alone, because each has a Git lock.
+## After a reboot
+
+Run `git layerfs mount --all`, for example at login. Each worktree then has:
+
+| Since the last `sync` or `gc` | The files |
+|---|---|
+| Git has committed or staged nothing | are those of the last `sync` |
+| Git has committed, staged or checked out something | are a fresh checkout of HEAD, plus the ignored and untracked files of the last `sync`. Older versions of files that this replaces, and that had uncommitted changes at the `sync`, are in `.git/layerfs/saved` |
+| There was no `sync` | are a fresh checkout of HEAD |
+
+The command says which it was. In the last two cases the index of before, and the state of a merge or rebase that had stopped, are put aside in the worktree's Git directory. The same happens when only the daemon dies. If a mount is cut off halfway, Git says that `index.lock` exists; run `git layerfs mount` again, and do not delete that file.
+
+So a regular `git layerfs sync --all`, from a timer, limits what a crash can cost.
+
+## Limits
+
+- Do not unmount a worktree with `fusermount3` or `umount`, and do not delete its folder: the folder is the live mount. LayerFS cannot mount a worktree again that was unmounted by hand until its daemon ends. `git layerfs mount` then saves the changes and says so.
+- `gc` refuses for about a minute after a worktree was removed, because LayerFS 2.0.1 keeps its Store open for that long.
+- With LayerFS 2.0.1, `gc` does not give back the space of old versions of files in a worktree that still exists, only that of removed worktrees and bases.
+- One repository can have 256 mounted worktrees.
+- `sync --min-mb <MiB>` and `--idle <seconds>` skip worktrees with few or recent changes. They need a LayerFS that keeps uncommitted changes in files, which no released one does.
 
 ## How it works
 
-1. Each repository gets a LayerFS Store with one daemon, which holds at most 256 worktrees.
+1. Each repository gets a LayerFS Store with one daemon.
 2. `add` registers a Git worktree without files, forks a LayerFS Branch from the newest clean checkout, mounts it at the path, and lets Git write only the files that differ.
 3. Each step is recorded first, so after a kill the next `mount`, `remove --force` or `prune` finishes or undoes it.
 4. The daemon runs in a systemd scope of its own where there is one, so it goes on when the service that ran Git restarts.
 
-After you move a repository, run `git worktree repair` and `git layerfs mount <worktree>` in it once.
+`git worktree remove` and `git worktree prune` leave these worktrees alone, because each has a Git lock. After you move a repository, run `git worktree repair` and `git layerfs mount <worktree>` in it once.
 
-LayerFS data and the list of repositories are in `~/.local/share/git-layerfs`, or in the folder of the Git config `layerfs.root`. Records about a repository are in its `.git/layerfs`.
+Records about a repository are in its `.git/layerfs`, and those about a worktree in `layerfs.json` in its Git directory.
 
 ## Tests
 
 ```bash
 cargo test
 cargo build && tests/all.sh /folder/with/layerfs-and-layerfs-daemon
-# with a LayerFS that keeps uncommitted changes:
-KEEPS=1 tests/all.sh /folder/with/layerfs-and-layerfs-daemon
 ```
 
-The second one uses a real LayerFS in folders of its own, and takes about 20 seconds.
+The second one uses a real LayerFS in folders of its own, kills its daemons, and takes about 30 seconds. `KEEPS=1` is for a LayerFS that keeps uncommitted changes when its daemon dies.
+
+## License
+
+[MIT](LICENSE)

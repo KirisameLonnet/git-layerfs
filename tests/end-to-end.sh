@@ -11,7 +11,7 @@ echo three > c; git rm -q b link; git add . && git commit -qm second
 printf '#!/bin/sh\necho "$@" > "%s/hook"\n' "$work" > .git/hooks/post-checkout; chmod +x .git/hooks/post-checkout
 
 w1="$work/w t/one"; w2="$work/w t/two"
-ok "add with Ait's arguments" git layerfs add "$w1" -b one --no-track main
+ok "add with the path before the options" git layerfs add "$w1" -b one --no-track main
 is "its files are a clean checkout" "$(git -C "$w1" status --porcelain; ls "$w1" | xargs)" "c dir run"
 is "its branch" "$(git -C "$w1" branch --show-current)" one
 is "the post-checkout hook ran" "$(cat "$work/hook")" "$(printf '0%.0s' {1..40}) $(git rev-parse main) 1"
@@ -23,7 +23,8 @@ no "a branch that is checked out is refused" git layerfs add "$work/w t/again" o
 is "and leaves no registration" "$(registered "$work/w t/again")" 0
 no "an unsupported option is refused" git layerfs add --orphan "$work/w t/orphan"
 is "list equals git worktree list" "$(git layerfs list --porcelain)" "$(git worktree list --porcelain)"
-is "the daemon runs outside the caller's cgroup" "$(for p in $(daemons); do cat "/proc/$p/cgroup"; done | grep -cvxF "$(cat /proc/self/cgroup)")" 1
+systemd-run --user --scope --quiet true 2>/dev/null &&
+  is "the daemon runs outside the caller's cgroup" "$(for p in $(daemons); do cat "/proc/$p/cgroup"; done | grep -cvxF "$(cat /proc/self/cgroup)")" 1
 
 echo "-- worktrees are apart"
 echo changed > "$w1/c"; mkdir "$w1/target"; echo built > "$w1/target/x"

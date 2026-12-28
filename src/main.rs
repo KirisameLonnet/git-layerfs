@@ -8,6 +8,7 @@ mod git;
 mod layerfs;
 mod mounts;
 mod repo;
+mod upkeep;
 mod worktree;
 
 use std::process::ExitCode;
@@ -42,9 +43,9 @@ fn main() -> ExitCode {
         "remove" => args::Remove::parse(rest).and_then(|remove| worktree::remove(&remove, rest)),
         "prune" => args::Prune::parse(rest).and_then(|prune| worktree::prune(&prune)),
         "mount" => args::Mount::parse(rest).and_then(|mount| worktree::mount(&mount)),
-        "warm" => args::Warm::parse(rest).and_then(|warm| worktree::warm(&warm)),
-        "sync" => args::Sync::parse(rest).and_then(|sync| worktree::sync(&sync)),
-        "gc" => args::Gc::parse(rest).and_then(|gc| worktree::gc(&gc)),
+        "warm" => args::Warm::parse(rest).and_then(|warm| upkeep::warm(&warm)),
+        "sync" => args::Sync::parse(rest).and_then(|sync| upkeep::sync(&sync)),
+        "gc" => args::Gc::parse(rest).and_then(|gc| upkeep::gc(&gc)),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             Ok(())

@@ -36,3 +36,19 @@ reboot() {
 # Overlays LayerFS keeps for a next mount.
 kept() { find "$work/data/layerfs" -path '*/kept/*' -name '*.sqlite' | wc -l; }
 git_dir() { git -C "$1" rev-parse --absolute-git-dir; }
+
+# Stands in for `layerfs`. It kills its caller before or after the call that DIE names.
+cat > "$work/killer" <<SH
+#!/usr/bin/env bash
+call="\$1 \$2"
+[ "\${DIE:-}" = "before \$call" ] && { kill -9 \$PPID; exit 1; }
+"$bin/layerfs" "\$@"; code=\$?
+[ "\${DIE:-}" = "after \$call" ] && kill -9 \$PPID
+exit \$code
+SH
+chmod +x "$work/killer"
+dies() {
+  local when=$1; shift
+  ( export DIE="$when" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=layerfs.program GIT_CONFIG_VALUE_0="$work/killer"; "$@" ) >"$work/log" 2>&1
+  is "killed $when" $? 137
+}

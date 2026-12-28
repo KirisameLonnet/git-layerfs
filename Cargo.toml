@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.89"
 description = "Git worktrees whose files live in LayerFS and share their unchanged content"
 license = "MIT"
+repository = "https://github.com/KirisameLonnet/git-layerfs"
 publish = false
 
 [dependencies]

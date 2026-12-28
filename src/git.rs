@@ -1,6 +1,8 @@
 //! Running Git.
 
 use std::ffi::OsStr;
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -55,8 +57,42 @@ pub fn run<S: AsRef<OsStr>>(mut command: Command, arguments: &[S]) -> Result<()>
     Err(format!("`{}` failed", line(arguments)))
 }
 
+/// Run `command` with `arguments` and `input` as its standard input.
+pub fn feed<S: AsRef<OsStr>>(mut command: Command, arguments: &[S], input: &[u8]) -> Result<()> {
+    let failed = |error| format!("`{}` failed: {error}", line(arguments));
+    let mut child = command
+        .args(arguments)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .map_err(failed)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input).map_err(failed)?;
+    }
+    match child.wait().map_err(failed)?.success() {
+        true => Ok(()),
+        false => Err(format!("`{}` failed", line(arguments))),
+    }
+}
+
 /// The trimmed standard output of `command` with `arguments`.
-pub fn output<S: AsRef<OsStr>>(mut command: Command, arguments: &[S]) -> Result<String> {
+pub fn output<S: AsRef<OsStr>>(command: Command, arguments: &[S]) -> Result<String> {
+    String::from_utf8(bytes(command, arguments)?)
+        .map(|text| text.trim_end_matches('\n').to_owned())
+        .map_err(|_| format!("`{}` answered text that is not UTF-8", line(arguments)))
+}
+
+/// The paths `command` lists with `-z`, which need not be UTF-8.
+pub fn paths<S: AsRef<OsStr>>(command: Command, arguments: &[S]) -> Result<Vec<PathBuf>> {
+    let bytes = bytes(command, arguments)?;
+    let names = bytes
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty());
+    Ok(names.map(|name| OsStr::from_bytes(name).into()).collect())
+}
+
+/// The standard output of `command` with `arguments`.
+pub fn bytes<S: AsRef<OsStr>>(mut command: Command, arguments: &[S]) -> Result<Vec<u8>> {
     let output = command
         .args(arguments)
         .stdin(Stdio::null())
@@ -66,9 +102,7 @@ pub fn output<S: AsRef<OsStr>>(mut command: Command, arguments: &[S]) -> Result<
         let cause = String::from_utf8_lossy(&output.stderr);
         return Err(format!("`{}` failed: {}", line(arguments), cause.trim()));
     }
-    String::from_utf8(output.stdout)
-        .map(|text| text.trim_end_matches('\n').to_owned())
-        .map_err(|_| format!("`{}` answered text that is not UTF-8", line(arguments)))
+    Ok(output.stdout)
 }
 
 /// `git worktree <command> <arguments>` with its output and errors as they are.

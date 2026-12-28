@@ -16,6 +16,8 @@ use crate::{Result, git};
 const WORKSPACES: &str = "256";
 /// The one project of each repository's Store.
 const PROJECT: &str = "repo";
+/// How long `compact` waits for a daemon that is ending.
+const COMPACT_WAIT: Duration = Duration::from_secs(3);
 
 /// Why `layerfs` refused a call.
 #[derive(Debug)]
@@ -227,6 +229,15 @@ impl LayerFs {
         }
     }
 
+    /// Whether [`Self::fork_shallow`] drops earlier Commits. It asks the help text, because a
+    /// Branch made to find out would have to be removed, and see [`Self::compact`] for that.
+    pub fn forks_shallow(&self) -> bool {
+        let mut help = self.command(Command::new(&self.program));
+        help.args(["branch", "fork", "--help"])
+            .output()
+            .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains("--shallow"))
+    }
+
     /// Remove `branch`; one that is already gone counts as removed.
     pub fn remove_branch(&self, store: &str, branch: &str) -> Result<()> {
         match self.call(&["branch", "remove", &project(store), branch]) {
@@ -287,10 +298,12 @@ impl LayerFs {
         Ok(())
     }
 
-    /// Commit `name` if it has changes. Returns `true` when a new Commit was created.
-    pub fn commit_if_dirty(&self, name: &str, message: &str) -> Result<bool> {
-        let answer = self.call(&["workspace", "commit", &handle(name), "-m", message])?;
-        Ok(!answer["unchanged"].as_bool().unwrap_or(false))
+    /// Whether files of the Workspace `name` other than `.git` differ from its last commit.
+    pub fn has_changes(&self, name: &str) -> Result<bool> {
+        let answer = self.call(&["workspace", "status", &handle(name)])?;
+        let changes = answer["changes"].as_array().map_or(&[][..], Vec::as_slice);
+        let other = |change: &Value| change["path"] != "/.git";
+        Ok(answer["partial"] == true || changes.iter().any(other))
     }
 
     /// End the Workspace `name` and drop what it has not committed. `Busy` changes nothing.
@@ -305,14 +318,37 @@ impl LayerFs {
             .map(drop)
     }
 
-    /// Reclaim dead bytes from `store`. Returns freed bytes.
-    pub fn compact(&self, store: &str) -> std::result::Result<u64, Refusal> {
-        let answer = self.call(&["store", "compact", store])?;
-        Ok(answer["freed_bytes"].as_u64().unwrap_or(0))
+    /// Give back the space of what no Branch of `store` has. Nothing of it may be mounted.
+    pub fn compact(&self, store: &str) -> Result<()> {
+        let end = Instant::now() + COMPACT_WAIT;
+        loop {
+            match self.call(&["store", "compact", store]) {
+                Ok(_) => return Ok(()),
+                // The daemon of the last mount may still be ending, with the Store open.
+                Err(refusal)
+                    if matches!(refusal.kind.as_str(), "Busy" | "Conflict")
+                        && Instant::now() < end =>
+                {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                // LayerFS 2.0.1 has a background process that keeps the Store open after a Branch
+                // with Commits of its own was removed, until it has had no call for a minute.
+                Err(refusal) if refusal.kind == "Conflict" => {
+                    return Err(format!(
+                        "LayerFS still has the Store open, as it does after a worktree was \
+                         removed; run `gc` again when no `git layerfs` command has run for a \
+                         minute ({})",
+                        refusal.message
+                    ));
+                }
+                Err(refusal) => return Err(refusal.into()),
+            }
+        }
     }
 
-    /// On-disk size and latest modification time of the kept overlay (`.sqlite` + `.sqlite-wal`)
-    /// for Workspace `name` in `store`, if present.
+    /// Size on disk and time of the last change of what the Workspace `name` has not committed.
+    /// `None` when LayerFS does not keep it in files, as in the released versions: they have no
+    /// call that tells.
     pub fn overlay_stats(&self, store: &str, name: &str) -> Result<Option<(u64, SystemTime)>> {
         let project = project(store);
         let handle = handle(name);

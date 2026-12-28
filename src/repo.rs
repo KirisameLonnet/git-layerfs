@@ -5,16 +5,21 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::layerfs::{self, LayerFs, unique};
+use crate::mounts::{self, State};
+use crate::worktree::PLAIN_INDEX;
 use crate::{Result, git};
 
 /// Reason of the Git lock on each worktree. The lock keeps `git worktree prune` and `git gc`
 /// from dropping the registration of a worktree that is not mounted.
 pub const LOCK_REASON: &str = "git-layerfs";
+
+/// First part of the names of the Branches, folders and indexes `warm` works in.
+pub const STAGING: &str = "warm";
 
 /// The clean checkout new worktrees start from, so that only files that differ are written.
 #[derive(Debug, Serialize, Deserialize)]
@@ -32,8 +37,10 @@ pub struct Base {
 /// How far the files of a worktree are. It is saved before each step, so that a command killed
 /// at any point is finished, or reported, by the next one.
 ///
-/// A commit of the LayerFS Branch has no `.git`, except between `Detaching` and `Kept`. So
-/// finding `.git` after a mount proves that LayerFS kept the changes made since that commit.
+/// Released versions of LayerFS drop what was not committed when their daemon dies, and do not
+/// say so. The `.git` file tells: a LayerFS commit has none, or one with another time than the
+/// file that is in use since; see [`Record::stamp`]. So after a mount [`Worktree::is_current`]
+/// answers whether the changes made since the last commit are there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Files {
@@ -44,7 +51,7 @@ pub enum Files {
     /// Being mounted; `.git` says whether LayerFS kept the changes.
     Mounting,
     /// Being replaced with a checkout of HEAD. The value names the folder in the Git directory
-    /// that has the index of before.
+    /// that has the index of before, and `files-index`, the one that matches the files.
     Restoring(String),
     /// Being saved to the Branch, together with `.git`, because the mount was detached by hand.
     Detaching,
@@ -68,6 +75,28 @@ pub struct Record {
     /// The kernel's number of its last mount.
     pub device: Option<String>,
     pub files: Files,
+    /// The time of the `.git` file in use, once a LayerFS commit was made that has a `.git`. It
+    /// is set anew around each such commit, so no commit has a `.git` with this time. The time a
+    /// commit does have names its [`Snapshot`].
+    #[serde(default)]
+    pub stamp: Option<SystemTime>,
+}
+
+/// What Git had for the files of one LayerFS commit. It is written before the commit.
+pub struct Snapshot {
+    folder: PathBuf,
+}
+
+impl Snapshot {
+    /// The index that matches the files.
+    pub fn index(&self) -> PathBuf {
+        self.folder.join("index")
+    }
+
+    /// See `git_state`.
+    pub fn state(&self) -> Option<String> {
+        fs::read_to_string(self.folder.join("state")).ok()
+    }
 }
 
 /// One worktree of this tool.
@@ -87,7 +116,102 @@ impl Worktree {
         self.save()
     }
 
-    /// Copy of the index at the last commit of its LayerFS Branch.
+    pub fn pointer(&self) -> PathBuf {
+        self.record.path.join(".git")
+    }
+
+    fn pointer_time(&self) -> Option<SystemTime> {
+        let file = fs::symlink_metadata(self.pointer()).ok()?;
+        file.modified().ok()
+    }
+
+    /// Whether the mounted files are the ones last in use, and not those of an earlier commit.
+    pub fn is_current(&self) -> bool {
+        let time = self.pointer_time();
+        time.is_some() && (self.record.stamp.is_none() || self.record.stamp == time)
+    }
+
+    fn snapshots(&self) -> PathBuf {
+        self.git_dir.join("layerfs-snapshots")
+    }
+
+    /// The snapshot of the commit whose files are mounted, if that commit has a `.git`.
+    pub fn snapshot(&self) -> Option<Snapshot> {
+        let folder = self.snapshots().join(name_of(self.pointer_time()?));
+        folder.is_dir().then_some(Snapshot { folder })
+    }
+
+    /// Prepare a commit that has `.git`, with the Git state `state`: afterwards `.git` has a time
+    /// of its own that names the snapshot, and the record has another one, for
+    /// [`Self::stamp_pointer`] to set after the commit.
+    pub fn take_snapshot(&mut self, state: &str) -> Result<Snapshot> {
+        let time = SystemTime::now();
+        // No commit has this time yet, so the files still count as the current ones.
+        self.record.stamp = Some(time);
+        self.save()?;
+        self.stamp_pointer()?;
+        let folder = self.snapshots().join(name_of(time));
+        fs::create_dir_all(&folder).map_err(|error| format!("{}: {error}", folder.display()))?;
+        self.keep_index(&folder.join("index"))?;
+        layerfs::write(&folder.join("state"), state.as_bytes())?;
+        self.record.stamp = Some(time.max(SystemTime::now()) + Duration::from_nanos(1));
+        self.save()?;
+        Ok(Snapshot { folder })
+    }
+
+    /// The state of the only snapshot. There are more when a commit has failed.
+    pub fn last_state(&self) -> Option<String> {
+        let mut names = names(&self.snapshots()).ok()?.into_iter();
+        let folder = self.snapshots().join(names.next()?);
+        names
+            .next()
+            .is_none()
+            .then_some(Snapshot { folder })?
+            .state()
+    }
+
+    /// Delete all snapshots except `kept`.
+    pub fn drop_snapshots(&self, kept: Option<&Snapshot>) -> Result<()> {
+        for name in names(&self.snapshots())? {
+            let folder = self.snapshots().join(name);
+            if kept.is_none_or(|kept| kept.folder != folder) {
+                fs::remove_dir_all(&folder)
+                    .map_err(|error| format!("{}: {error}", folder.display()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Give the `.git` file the time that marks it as the one in use.
+    pub fn stamp_pointer(&self) -> Result<()> {
+        let Some(stamp) = self.record.stamp else {
+            return Ok(());
+        };
+        let path = self.pointer();
+        File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(stamp))
+            .map_err(|error| format!("{}: {error}", path.display()))
+    }
+
+    /// Copy the index to `to`, in one file: Git deletes the shared part of a split index when its
+    /// own index no longer uses it. The folder must have the files.
+    pub fn keep_index(&self, to: &Path) -> Result<()> {
+        copy_index(&self.git_dir.join("index"), to)?;
+        if !names(&self.git_dir)?
+            .iter()
+            .any(|name| name.starts_with("sharedindex."))
+        {
+            return Ok(());
+        }
+        let mut git = git::in_worktree(&self.git_dir, &self.record.path);
+        git.env("GIT_INDEX_FILE", to);
+        let whole = ["update-index", "--no-split-index"];
+        git::run(git, &[&PLAIN_INDEX[..], &whole].concat())
+    }
+
+    /// Copy of the index at the last commit of its LayerFS Branch that has no `.git`.
     pub fn saved_index(&self) -> PathBuf {
         self.git_dir.join("layerfs-index")
     }
@@ -249,7 +373,7 @@ impl Repo {
         warm: bool,
     ) -> Result<()> {
         let store = &worktree.record.store;
-        let branch = unique("base");
+        let branch = self.new_branch(store, "base")?;
         layerfs.fork_shallow(store, &branch, &worktree.record.branch)?;
         self.install_base(layerfs, store, branch, &worktree.saved_index(), tree, warm)
     }
@@ -274,6 +398,7 @@ impl Repo {
         };
         copy_index(index_path, &self.base_index(&base))?;
         save(&self.folder.join("base.json"), &base)?;
+        self.in_use(&base.branch);
         if let Some(old) = old {
             let _ = fs::remove_file(self.base_index(&old));
             self.drop_branch(layerfs, store, &old.branch)?;
@@ -281,24 +406,77 @@ impl Repo {
         Ok(())
     }
 
-    /// Directory inside `.git/layerfs` for temporary staging folders.
-    pub fn scratch_dir(&self) -> &Path {
-        &self.folder
+    /// The folder and the index of `warm` for its Branch `staging`, which it has not made yet.
+    /// The Branch is noted as one to remove, so that `prune` cleans up after a killed `warm`.
+    pub fn stage(&self, store: &str, staging: &str) -> Result<(PathBuf, PathBuf)> {
+        self.note_removed(store, staging)?;
+        let folder = self.folder.join(staging);
+        fs::create_dir(&folder).map_err(|error| format!("{}: {error}", folder.display()))?;
+        Ok((folder, self.folder.join(format!("{staging}.index"))))
+    }
+
+    /// A name for a Branch to fork. It is noted as one to remove, for `prune`, until the record
+    /// that needs it is saved and [`Self::in_use`] says so.
+    pub fn new_branch(&self, store: &str, prefix: &str) -> Result<String> {
+        let branch = unique(prefix);
+        self.note_removed(store, &branch)?;
+        Ok(branch)
+    }
+
+    pub fn in_use(&self, branch: &str) {
+        let _ = fs::remove_file(self.folder.join("removed").join(branch));
+    }
+
+    fn note_removed(&self, store: &str, branch: &str) -> Result<()> {
+        layerfs::write(&self.folder.join("removed").join(branch), store.as_bytes())
     }
 
     /// Remove a LayerFS Branch now, or at a later prune if LayerFS still holds it.
     pub fn drop_branch(&self, layerfs: &LayerFs, store: &str, branch: &str) -> Result<()> {
-        let note = self.folder.join("removed").join(branch);
-        layerfs::write(&note, store.as_bytes())?;
+        self.note_removed(store, branch)?;
         if layerfs.remove_branch(store, branch).is_ok() {
-            let _ = fs::remove_file(&note);
+            self.in_use(branch);
         }
         Ok(())
     }
 
-    /// Try again to remove the Branches LayerFS held before.
+    /// Try again to remove the Branches LayerFS held before, and what a killed `warm` left.
     pub fn drop_held_branches(&self, layerfs: &LayerFs) -> Result<()> {
+        let staged = names(&self.folder)?
+            .into_iter()
+            .filter(|name| name.starts_with(STAGING))
+            .map(|name| self.folder.join(name))
+            .collect::<Vec<_>>();
+        for path in &staged {
+            if mounts::state(path)? == State::Dead {
+                mounts::detach_dead(path)?;
+            }
+        }
+        self.retry_removals(layerfs)?;
+        for path in staged {
+            // The folder is empty unless its Workspace could not be ended.
+            let _ = fs::remove_file(&path).or_else(|_| fs::remove_dir(&path));
+        }
+        Ok(())
+    }
+
+    fn retry_removals(&self, layerfs: &LayerFs) -> Result<()> {
+        // A command can be killed between saving the record and deleting the note.
+        let mut used = self
+            .base()?
+            .map(|base| base.branch)
+            .into_iter()
+            .collect::<Vec<_>>();
+        used.extend(
+            self.worktrees()?
+                .into_iter()
+                .map(|worktree| worktree.record.branch),
+        );
         for name in names(&self.folder.join("removed"))? {
+            if used.contains(&name) {
+                self.in_use(&name);
+                continue;
+            }
             let note = self.folder.join("removed").join(&name);
             let store = fs::read_to_string(&note)
                 .map_err(|error| format!("{}: {error}", note.display()))?;
@@ -311,6 +489,11 @@ impl Repo {
             }
         }
         Ok(())
+    }
+
+    /// A new folder for files that a checkout is about to replace. It outlives the worktree.
+    pub fn saved_folder(common: &Path, name: &str) -> PathBuf {
+        common.join("layerfs/saved").join(name)
     }
 
     /// Every worktree of this tool that is registered in the repository.
@@ -399,6 +582,11 @@ pub fn candidates(path: &str) -> Vec<PathBuf> {
         });
     }
     found
+}
+
+fn name_of(time: SystemTime) -> String {
+    let since = time.duration_since(SystemTime::UNIX_EPOCH);
+    format!("{:020}", since.unwrap_or_default().as_nanos())
 }
 
 /// Copy an index with its time, which tells Git which files it must read again.

@@ -4,18 +4,7 @@
 # shellcheck source=tests/lib.sh
 source "$(dirname "$0")/lib.sh"
 
-# Stands in for `layerfs`. It kills its caller before or after the call that DIE names.
-cat > "$work/layerfs" <<SH
-#!/usr/bin/env bash
-call="\$1 \$2"
-[ "\${DIE:-}" = "before \$call" ] && { kill -9 \$PPID; exit 1; }
-"$bin/layerfs" "\$@"; code=\$?
-[ "\${DIE:-}" = "after \$call" ] && kill -9 \$PPID
-exit \$code
-SH
-chmod +x "$work/layerfs"; git config --global layerfs.program "$work/layerfs"
 git config --global protocol.file.allow always
-dies() { local when=$1; shift; ( DIE="$when" "$@" ) >"$work/log" 2>&1; is "killed $when" $? 137; }
 
 repo="$work/repo"; git init -q -b main "$repo"; cd "$repo" || exit 2
 echo one > a; git add . && git commit -qm first

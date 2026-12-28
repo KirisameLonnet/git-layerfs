@@ -1,0 +1,34 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  LAYERFS: v2.0.1
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.89 --profile minimal --component rustfmt,clippy && rustup default 1.89
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked
+      - run: sudo apt-get update && sudo apt-get install -y fuse3
+      - name: Get LayerFS
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/layerfs" && cd "$RUNNER_TEMP/layerfs"
+          file="layerfs-$LAYERFS-linux-x86_64.tar.gz"
+          gh release download "$LAYERFS" --repo Ephemeral-AI-Lab/layerfs -p "$file" -p SHA256SUMS
+          sha256sum -c SHA256SUMS --ignore-missing
+          tar xzf "$file"
+      - run: tests/all.sh "$RUNNER_TEMP/layerfs/bin"
