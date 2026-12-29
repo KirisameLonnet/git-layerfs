@@ -1,9 +1,13 @@
 //! What is mounted at a worktree's path, read from the kernel's own table.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
-use crate::Result;
+use crate::{Result, process};
+
+/// Time limit of the system's small programs.
+const LIMIT: Duration = Duration::from_secs(30);
 
 #[cfg(target_os = "linux")]
 use linux as system;
@@ -21,28 +25,41 @@ pub enum State {
     Foreign,
 }
 
-/// The state of `path`, whose parent folders are resolved.
+/// The state of `path`.
 pub fn state(path: &Path) -> Result<State> {
-    // The last mount at a path hides the ones before it.
-    let Some(entry) = table()?.into_iter().rfind(|entry| entry.path == path) else {
+    let Some(entry) = entry_at(table()?, path) else {
         return Ok(State::Unmounted);
     };
     if !entry.layerfs {
         return Ok(State::Foreign);
     }
-    system::answers(path).map(|answers| if answers { State::Live } else { State::Dead })
+    system::answers(&entry.path).map(|answers| if answers { State::Live } else { State::Dead })
 }
 
 /// Whether anything is mounted at `path` or below it.
 pub fn any_within(path: &Path) -> Result<bool> {
-    Ok(table()?.iter().any(|entry| entry.path.starts_with(path)))
+    Ok(is_any_within(path, &table()?))
+}
+
+fn is_any_within(path: &Path, entries: &[Entry]) -> bool {
+    let within = |path: &Path| entries.iter().any(|entry| entry.path.starts_with(path));
+    within(path) || path.canonicalize().is_ok_and(|path| within(&path))
+}
+
+/// The mount at `path`. The last one there hides the ones before it.
+///
+/// Links are only resolved when the table does not have `path` itself, because that uses the
+/// folder, which is slow on macOS if its daemon has ended.
+fn entry_at(mut entries: Vec<Entry>, path: &Path) -> Option<Entry> {
+    let last = |path: &Path| entries.iter().rposition(|entry| entry.path == path);
+    let at = last(path).or_else(|| last(&path.canonicalize().ok()?))?;
+    Some(entries.swap_remove(at))
 }
 
 /// The system's number for the LayerFS mount at `path`, with the name of this boot. A mount keeps
 /// it when a parent folder is renamed; after an unmount another mount can get it.
 pub fn device(path: &Path) -> Result<Option<String>> {
-    let entry = table()?.into_iter().rfind(|entry| entry.path == path);
-    Ok(entry
+    Ok(entry_at(table()?, path)
         .filter(|entry| entry.layerfs)
         .and_then(|entry| system::device(&entry))
         .map(|device| in_this_boot(&device)))
@@ -64,12 +81,10 @@ pub fn with_device(device: &str) -> Result<Option<PathBuf>> {
 /// keep the Workspace and refuse to end it.
 pub fn detach_dead(path: &Path) -> Result<()> {
     let (program, options) = system::DETACH;
-    let output = Command::new(program)
-        .args(options)
-        .arg(path)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("cannot run {program}: {error}"))?;
+    let mut command = Command::new(program);
+    command.args(options).arg(path);
+    let output = process::run(&mut command, &[], LIMIT)
+        .map_err(|failure| format!("detaching {}: {program}: {failure}", path.display()))?;
     if output.status.success() {
         return Ok(());
     }
@@ -175,9 +190,9 @@ mod macos {
     use std::net::{Ipv4Addr, TcpStream};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
-    use super::{Entry, Path, Result};
+    use super::{Entry, LIMIT, Path, Result, process};
 
     pub const DETACH: (&str, &[&str]) = ("/sbin/umount", &["-f"]);
     /// What LayerFS exports.
@@ -268,11 +283,10 @@ mod macos {
     }
 
     fn output(program: &str, arguments: &[&str]) -> std::io::Result<Vec<u8>> {
-        let output = Command::new(program)
-            .args(arguments)
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()?;
+        let mut command = Command::new(program);
+        command.args(arguments).env("LC_ALL", "C");
+        let output = process::run(&mut command, &[], LIMIT)
+            .map_err(|failure| std::io::Error::other(format!("{program}: {failure}")))?;
         match output.status.success() {
             true => Ok(output.stdout),
             false => Err(std::io::Error::other(format!(
@@ -334,5 +348,33 @@ mod tests {
         assert_eq!(macos::port_of(b"/a b", text), Some(3));
         assert_eq!(macos::port_of(b"/b", text), None);
         assert_eq!(macos::port_of(b"/c", text), Some(6));
+        for line in [
+            "10.0.0.5:/export on /Volumes/nas (nfs, nodev, nosuid)",
+            "127.0.0.1:/tunnel on /Volumes/other (nfs, nodev, nosuid)",
+        ] {
+            assert!(!macos::parse(line.as_bytes()).unwrap().layerfs, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_mount_is_found_at_a_folder_and_below_it_but_not_beside_it() {
+        let entries = || {
+            let mount = |path: &str, layerfs| Entry {
+                device: "0:1".to_owned(),
+                path: path.into(),
+                layerfs,
+            };
+            vec![mount("/w/super/a b", false), mount("/w/super/a b", true)]
+        };
+        assert!(is_any_within(Path::new("/w/super"), &entries()));
+        assert!(is_any_within(Path::new("/w/super/a b"), &entries()));
+        assert!(!is_any_within(Path::new("/w/sup"), &entries()));
+        assert!(!is_any_within(Path::new("/w/super/a"), &entries()));
+        assert!(
+            entry_at(entries(), Path::new("/w/super/a b"))
+                .unwrap()
+                .layerfs
+        );
+        assert!(entry_at(entries(), Path::new("/w/super")).is_none());
     }
 }

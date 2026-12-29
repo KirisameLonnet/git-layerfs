@@ -10,10 +10,11 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use crate::Result;
+use crate::git::{Call, Git};
 use crate::layerfs::{self, LayerFs, unique};
 use crate::mounts::{self, State};
 use crate::worktree::PLAIN_INDEX;
-use crate::{Result, git};
 
 /// Reason of the Git lock on each worktree. The lock keeps `git worktree prune` and `git gc`
 /// from dropping the registration of a worktree that is not mounted.
@@ -98,10 +99,17 @@ impl Snapshot {
     pub fn state(&self) -> Option<String> {
         fs::read_to_string(self.folder.join("state")).ok()
     }
+
+    /// Delete it, when there is no commit it belongs to.
+    pub fn delete(&self) -> Result<()> {
+        fs::remove_dir_all(&self.folder)
+            .map_err(|error| format!("{}: {error}", self.folder.display()))
+    }
 }
 
 /// One worktree of this tool.
 pub struct Worktree {
+    pub git: Git,
     pub git_dir: PathBuf,
     pub record: Record,
 }
@@ -153,11 +161,18 @@ impl Worktree {
         self.stamp_pointer()?;
         let folder = self.snapshots().join(name_of(time));
         fs::create_dir_all(&folder).map_err(|error| format!("{}: {error}", folder.display()))?;
-        self.keep_index(&folder.join("index"))?;
-        layerfs::write(&folder.join("state"), state.as_bytes())?;
+        let snapshot = Snapshot { folder };
+        let written = self
+            .keep_index(&snapshot.index())
+            .and_then(|()| layerfs::write(&snapshot.folder.join("state"), state.as_bytes()));
+        if let Err(error) = written {
+            // It can have a part of the index, on a disk that is full.
+            let _ = snapshot.delete();
+            return Err(error);
+        }
         self.record.stamp = Some(time.max(SystemTime::now()) + Duration::from_nanos(1));
         self.save()?;
-        Ok(Snapshot { folder })
+        Ok(snapshot)
     }
 
     /// The state of the only snapshot. There are more when a commit has failed.
@@ -176,8 +191,7 @@ impl Worktree {
         for name in names(&self.snapshots())? {
             let folder = self.snapshots().join(name);
             if kept.is_none_or(|kept| kept.folder != folder) {
-                fs::remove_dir_all(&folder)
-                    .map_err(|error| format!("{}: {error}", folder.display()))?;
+                Snapshot { folder }.delete()?;
             }
         }
         Ok(())
@@ -206,19 +220,30 @@ impl Worktree {
         {
             return Ok(());
         }
-        let mut git = git::in_worktree(&self.git_dir, &self.record.path);
-        git.env("GIT_INDEX_FILE", to);
         let whole = ["update-index", "--no-split-index"];
-        git::run(git, &[&PLAIN_INDEX[..], &whole].concat())
+        self.on_files()
+            .env("GIT_INDEX_FILE", to)
+            .run(&[&PLAIN_INDEX[..], &whole].concat())
     }
 
     /// Copy of the index at the last commit of its LayerFS Branch that has no `.git`.
     pub fn saved_index(&self) -> PathBuf {
         self.git_dir.join("layerfs-index")
     }
+
+    /// Git on its Git directory.
+    pub fn on_git_dir(&self) -> Call {
+        self.git.at(&self.git_dir)
+    }
+
+    /// Git on its files, which need no `.git`.
+    pub fn on_files(&self) -> Call {
+        self.git.in_worktree(&self.git_dir, &self.record.path)
+    }
 }
 
 pub struct Repo {
+    pub git: Git,
     pub common: PathBuf,
     folder: PathBuf,
     /// Held for as long as this value lives: one command changes a repository at a time.
@@ -233,21 +258,27 @@ struct StoreRecord {
 }
 
 impl Repo {
-    pub fn open(common: PathBuf) -> Result<Self> {
-        Self::with(common, layerfs::lock)
+    pub fn open(git: Git, common: PathBuf) -> Result<Self> {
+        Self::with(git, common, layerfs::lock)
     }
 
     /// Open the repository unless another command keeps it for longer than `limit`.
-    pub fn open_within(common: PathBuf, limit: Duration) -> Result<Self> {
-        Self::with(common, |path| layerfs::lock_within(path, limit))
+    pub fn open_within(git: Git, common: PathBuf, limit: Duration) -> Result<Self> {
+        Self::with(git, common, |path| layerfs::lock_within(path, limit))
     }
 
-    fn with(common: PathBuf, lock: impl FnOnce(&Path) -> Result<File>) -> Result<Self> {
+    /// Whether the repository at `common` was ever opened.
+    pub fn is_used(common: &Path) -> bool {
+        common.join("layerfs/lock").is_file()
+    }
+
+    fn with(git: Git, common: PathBuf, lock: impl FnOnce(&Path) -> Result<File>) -> Result<Self> {
         let folder = common.join("layerfs");
         fs::create_dir_all(folder.join("removed"))
             .map_err(|error| format!("{}: {error}", folder.display()))?;
         let lock = lock(&folder.join("lock"))?;
         Ok(Self {
+            git,
             common,
             folder,
             _lock: lock,
@@ -296,19 +327,21 @@ impl Repo {
         }
         // Git rewrites a file when its content differs, not when its attributes do. A tree that
         // Git has since deleted counts as different.
-        let changed = git::output(
-            git::at(&self.common),
-            &[
-                "diff-tree",
-                "-r",
-                "--name-only",
-                &base.tree,
-                tree,
-                "--",
-                ":(glob)**/.gitattributes",
-            ],
-        );
+        let changed = self.on_common().output(&[
+            "diff-tree",
+            "-r",
+            "--name-only",
+            &base.tree,
+            tree,
+            "--",
+            ":(glob)**/.gitattributes",
+        ]);
         Ok(changed.is_ok_and(|names| names.is_empty()).then_some(base))
+    }
+
+    /// Git on the repository's Git directory.
+    pub fn on_common(&self) -> Call {
+        self.git.at(&self.common)
     }
 
     fn base(&self) -> Result<Option<Base>> {
@@ -331,12 +364,12 @@ impl Repo {
     /// Git settings and attributes outside the tree that change the files Git writes.
     fn conversion(&self) -> Result<String> {
         let names = r"^(core\.(autocrlf|eol|symlinks|filemode|attributesfile)|filter\..*)$";
-        let settings = git::output(git::at(&self.common), &["config", "--get-regexp", names]);
+        let settings = self.on_common().output(&["config", "--get-regexp", names]);
         let mut all = vec![settings.unwrap_or_default()];
         // Git LFS leaves its files out with this.
         all.push(std::env::var("GIT_LFS_SKIP_SMUDGE").unwrap_or_default());
         let mut files = vec![self.common.join("info/attributes")];
-        files.extend(git::config_path("core.attributesfile").or_else(|| {
+        files.extend(self.attributes_file().or_else(|| {
             let config = std::env::var_os("XDG_CONFIG_HOME")
                 .filter(|folder| !folder.is_empty())
                 .map(PathBuf::from)
@@ -344,7 +377,7 @@ impl Repo {
             Some(config.join("git/attributes"))
         }));
         // Only newer versions of Git say where the system's file is.
-        let system = git::output(git::at(&self.common), &["var", "GIT_ATTR_SYSTEM"]);
+        let system = self.on_common().output(&["var", "GIT_ATTR_SYSTEM"]);
         files.extend(system.ok().map(PathBuf::from));
         for file in files {
             match fs::read(&file) {
@@ -358,6 +391,12 @@ impl Repo {
             }
         }
         Ok(all.join("\n"))
+    }
+
+    fn attributes_file(&self) -> Option<PathBuf> {
+        let setting = ["config", "--type=path", "--get", "core.attributesfile"];
+        let path = self.on_common().output(&setting).ok()?;
+        (!path.is_empty()).then(|| path.into())
     }
 
     /// Make the clean checkout of `worktree` the starting point of the next ones.
@@ -432,8 +471,28 @@ impl Repo {
         self.note_removed(store, branch)?;
         if layerfs.remove_branch(store, branch).is_ok() {
             self.in_use(branch);
+            self.has_waste(true);
         }
         Ok(())
+    }
+
+    /// Record whether the Store has data of removed Branches, which `compact` gives back.
+    pub fn has_waste(&self, has: bool) {
+        let note = self.waste();
+        // Without the note the space is given back after the next removal.
+        let _ = match has {
+            true => fs::write(note, "").map_err(|error| error.to_string()),
+            false => fs::remove_file(note).map_err(|error| error.to_string()),
+        };
+    }
+
+    /// Whether `compact` can give back something now, as far as this repository knows.
+    pub fn wants_compact(&self) -> Result<bool> {
+        Ok(self.waste().is_file() && names(&self.folder.join("removed"))?.is_empty())
+    }
+
+    fn waste(&self) -> PathBuf {
+        self.folder.join("needs-compact")
     }
 
     /// Try again to remove the Branches LayerFS held before, and what a killed `warm` left.
@@ -477,11 +536,15 @@ impl Repo {
             let store = fs::read_to_string(&note)
                 .map_err(|error| format!("{}: {error}", note.display()))?;
             // `remove` could not end the Workspace of a detached mount while its daemon ran.
-            if layerfs.knows(&store, &name)? {
-                let _ = layerfs.unmount(&name);
+            match layerfs.knows(&store, &name) {
+                Ok(true) => drop(layerfs.unmount(&name)),
+                Ok(false) => {}
+                // The Store can be in another LayerFS home, whose program removes the Branch.
+                Err(_) => continue,
             }
             if layerfs.remove_branch(&store, &name).is_ok() {
                 let _ = fs::remove_file(&note);
+                self.has_waste(true);
             }
         }
         Ok(())
@@ -502,7 +565,7 @@ impl Repo {
                 Ok(record) => record,
                 // One damaged record must not keep the other worktrees from being used.
                 Err(error) => {
-                    eprintln!("git-layerfs: warning: skipped a worktree: {error}");
+                    log::warn!("warning: skipped a worktree: {error}");
                     continue;
                 }
             };
@@ -511,7 +574,11 @@ impl Repo {
             };
             let moved = record.common != self.common;
             record.common.clone_from(&self.common);
-            let worktree = Worktree { git_dir, record };
+            let worktree = Worktree {
+                git: self.git,
+                git_dir,
+                record,
+            };
             if moved {
                 worktree.save()?;
             }
@@ -520,8 +587,8 @@ impl Repo {
         Ok(found)
     }
 
-    /// The worktree at `path`, which need not exist.
-    pub fn worktree(&self, path: &str) -> Result<Option<Worktree>> {
+    /// The worktree at `path`, which need not exist. An error when its record is damaged.
+    pub fn worktree(&self, path: &Path) -> Result<Option<Worktree>> {
         let mut worktrees = self.worktrees()?;
         let mut find = |path: Option<PathBuf>| {
             let at = worktrees
@@ -530,7 +597,24 @@ impl Repo {
             Some(worktrees.swap_remove(at))
         };
         // Resolving the path itself uses the mount, which is slow on macOS if it is dead.
-        Ok(find(in_resolved_parent(path)).or_else(|| find(Path::new(path).canonicalize().ok())))
+        let found = find(in_resolved_parent(path)).or_else(|| find(path.canonicalize().ok()));
+        if found.is_none() {
+            self.check_record(path)?;
+        }
+        Ok(found)
+    }
+
+    /// An error when Git has a worktree at `path` whose record cannot be read.
+    fn check_record(&self, path: &Path) -> Result<()> {
+        let paths = candidates(path);
+        let folder = self.common.join("worktrees");
+        for name in names(&folder)? {
+            let git_dir = folder.join(name);
+            if folder_of(&git_dir).is_some_and(|folder| paths.contains(&folder)) {
+                load::<Record>(&git_dir.join("layerfs.json"))?;
+            }
+        }
+        Ok(())
     }
 
     /// Folders registered by an `add` that was killed before it wrote the worktree's record.
@@ -546,12 +630,7 @@ impl Repo {
             {
                 continue;
             }
-            let Ok(pointer) = fs::read_to_string(git_dir.join("gitdir")) else {
-                continue;
-            };
-            // Joining keeps an absolute path, and follows a relative one from the Git directory.
-            let pointer = git_dir.join(pointer.trim_end());
-            found.extend(pointer.parent().map(Path::to_path_buf));
+            found.extend(folder_of(&git_dir));
         }
         Ok(found)
     }
@@ -560,11 +639,17 @@ impl Repo {
     /// is still there, so nothing may be mounted in it.
     pub fn unregister(&self, path: &Path) -> Result<()> {
         let arguments = ["worktree", "remove", "--force", "--force"].map(OsStr::new);
-        git::run(
-            git::at(&self.common),
-            &[&arguments[..], &[path.as_os_str()]].concat(),
-        )
+        self.on_common()
+            .run(&[&arguments[..], &[path.as_os_str()]].concat())
     }
+}
+
+/// The folder of the worktree whose Git directory is `git_dir`, as Git has it.
+fn folder_of(git_dir: &Path) -> Option<PathBuf> {
+    let pointer = fs::read_to_string(git_dir.join("gitdir")).ok()?;
+    // Joining keeps an absolute path, and follows a relative one from the Git directory.
+    let pointer = git_dir.join(pointer.trim_end());
+    in_resolved_parent(pointer.parent()?)
 }
 
 /// Whether a record that names `known` is that of the repository at `common`; see
@@ -586,15 +671,15 @@ pub fn store_at(common: &Path, layerfs: &LayerFs) -> Result<Option<String>> {
 
 /// The paths that `path` can mean in a record: with every link resolved, and with only its
 /// parent resolved, for a folder that is missing or a mount that only answers errors.
-pub fn candidates(path: &str) -> Vec<PathBuf> {
-    let resolved = Path::new(path).canonicalize().ok();
+pub fn candidates(path: &Path) -> Vec<PathBuf> {
+    let resolved = path.canonicalize().ok();
     resolved
         .into_iter()
         .chain(in_resolved_parent(path))
         .collect()
 }
 
-fn in_resolved_parent(path: &str) -> Option<PathBuf> {
+fn in_resolved_parent(path: &Path) -> Option<PathBuf> {
     let absolute = std::path::absolute(path).ok()?;
     let name = absolute.file_name()?;
     // The parent is gone too when a folder of several worktrees was moved.

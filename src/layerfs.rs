@@ -1,7 +1,7 @@
 //! Running the `layerfs` program against the home that `git layerfs` keeps for itself.
 
 use std::fs::{self, File, TryLockError};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -9,7 +9,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use crate::{Result, git};
+use crate::git::Git;
+use crate::process::{self, Failure};
+use crate::{Result, Settings};
 
 /// The most worktrees one repository's daemon holds. LayerFS allows no more, and its own
 /// default is 16.
@@ -25,12 +27,34 @@ const MACHINE: &str = if cfg!(target_os = "macos") {
 /// How long `compact` waits for a daemon that is ending.
 const COMPACT_WAIT: Duration = Duration::from_secs(3);
 
+/// Time limits of a call nobody watches: for most, and for those that move the contents of files.
+const LIMIT: Duration = Duration::from_secs(120);
+const LONG_LIMIT: Duration = Duration::from_secs(15 * 60);
+/// Time limit for finding out whether `systemd-run` works.
+const SCOPE_LIMIT: Duration = Duration::from_secs(10);
+/// [`Refusal::kind`] of a call that was stopped at its time limit.
+const TIMED_OUT: &str = "TimedOut";
+/// [`Refusal::kind`] of a call that ended without an answer that makes sense.
+const BAD_ANSWER: &str = "BadAnswer";
+
 /// Why `layerfs` refused a call.
 #[derive(Debug)]
 pub struct Refusal {
     /// Its stable name, such as `Busy`; empty when `layerfs` gave none.
     pub kind: String,
     pub message: String,
+}
+
+impl Refusal {
+    /// Whether the call has done nothing and will do nothing.
+    pub fn is_certain(&self) -> bool {
+        ![TIMED_OUT, BAD_ANSWER, ""].contains(&self.kind.as_str())
+    }
+
+    /// Whether another try can go better: someone uses the files, or there was no answer.
+    pub fn is_for_now(&self) -> bool {
+        ["Busy", TIMED_OUT].contains(&self.kind.as_str())
+    }
 }
 
 impl From<Refusal> for String {
@@ -41,7 +65,10 @@ impl From<Refusal> for String {
 
 type Answer = std::result::Result<Value, Refusal>;
 
+#[derive(Clone, Debug)]
 pub struct LayerFs {
+    /// How to run Git, and whether someone watches the calls of `layerfs` too.
+    pub git: Git,
     program: PathBuf,
     build: Option<PathBuf>,
     /// Folder of this tool: the LayerFS root, and the list of repositories.
@@ -53,7 +80,8 @@ pub struct LayerFs {
 impl LayerFs {
     /// Settings from Git config, all named `layerfs.*`.
     pub fn from_config() -> Result<Self> {
-        let root = match git::config_path("layerfs.root") {
+        let git = Git { attended: true };
+        let root = match git.config_path("layerfs.root") {
             Some(root) => root,
             None => std::env::var_os("XDG_DATA_HOME")
                 .map(PathBuf::from)
@@ -63,11 +91,30 @@ impl LayerFs {
                 .join("git-layerfs"),
         };
         Ok(Self {
-            program: git::config_path("layerfs.program").unwrap_or_else(|| "layerfs".into()),
-            build: git::config_path("layerfs.build"),
+            git,
+            program: git
+                .config_path("layerfs.program")
+                .unwrap_or_else(|| "layerfs".into()),
+            build: git.config_path("layerfs.build"),
             root,
-            store: git::config("layerfs.store", &[]),
+            store: git.config("layerfs.store", &[]),
         })
+    }
+
+    /// For a program that uses this library.
+    pub fn with(settings: Settings) -> Self {
+        Self {
+            git: Git { attended: false },
+            program: settings.program,
+            build: settings.build,
+            root: settings.root,
+            store: None,
+        }
+    }
+
+    /// `text` for someone who uses the commands of this tool, and nothing for other programs.
+    pub fn hint(&self, text: &'static str) -> &'static str {
+        if self.git.attended { text } else { "" }
     }
 
     fn command(&self, program: Command) -> Command {
@@ -109,11 +156,10 @@ impl LayerFs {
                 command
                     .args(["--user", "--scope", "--quiet", "--collect"])
                     .args(*literal)
-                    .arg("--")
-                    .stdin(Stdio::null());
+                    .arg("--");
                 command
             };
-            let works = scope().arg("true").output();
+            let works = process::run(scope().arg("true"), &[], SCOPE_LIMIT);
             if works.is_ok_and(|output| output.status.success()) {
                 let mut command = scope();
                 command.arg(&self.program);
@@ -145,18 +191,46 @@ impl LayerFs {
     }
 
     fn answer(&self, program: Command, arguments: &[&str]) -> Answer {
-        let output = self
-            .command(program)
-            .args(arguments)
-            .arg("--json")
-            .output()
-            .map_err(|error| Refusal {
-                kind: "NotRun".to_owned(),
-                message: format!("cannot run {}: {error}", self.program.display()),
-            })?;
+        let limit = match arguments {
+            ["workspace", "commit" | "status", ..] | ["store", "compact", ..] => LONG_LIMIT,
+            _ => LIMIT,
+        };
+        self.answer_within(program, arguments, limit)
+    }
+
+    fn answer_within(&self, program: Command, arguments: &[&str], limit: Duration) -> Answer {
+        let mut command = self.command(program);
+        command.args(arguments).arg("--json");
+        let output = match self.git.attended {
+            true => command.output().map_err(Failure::NotRun),
+            false => process::run(&mut command, &[], limit),
+        };
+        let output = output.map_err(|failure| {
+            let kind = match &failure {
+                Failure::NotRun(_) => "NotRun",
+                Failure::TimedOut(_) => TIMED_OUT,
+                Failure::PrintedTooMuch => BAD_ANSWER,
+            };
+            let missing =
+                matches!(&failure, Failure::NotRun(error) if error.kind() == ErrorKind::NotFound);
+            let message = match (&failure, missing) {
+                (_, true) => format!(
+                    "cannot run `{}` ({failure}); install official LayerFS so that it is on `PATH`",
+                    self.program.display()
+                ),
+                (Failure::NotRun(_), _) => {
+                    format!("cannot run `{}`: {failure}", self.program.display())
+                }
+                _ => format!("`layerfs {}`: {failure}", arguments.join(" ")),
+            };
+            Refusal {
+                kind: kind.to_owned(),
+                message,
+            }
+        })?;
         if output.status.success() {
             return serde_json::from_slice(&output.stdout).map_err(|error| Refusal {
-                kind: "BadAnswer".to_owned(),
+                kind: BAD_ANSWER.to_owned(),
                 message: format!("`layerfs {}`: {error}", arguments.join(" ")),
             });
         }
@@ -217,13 +291,18 @@ impl LayerFs {
         write(&self.root.join("repositories.json"), &bytes)
     }
 
-    /// Git directories of every repository `git layerfs add` was used in.
+    /// Whether a worktree was ever added.
+    pub fn is_used(&self) -> bool {
+        self.root.join("repositories.json").is_file()
+    }
+
+    /// Git directories of every repository that a worktree was added in.
     pub fn repositories(&self) -> Result<Vec<PathBuf>> {
         let path = self.root.join("repositories.json");
         match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|error| format!("{}: {error}", path.display())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
             Err(error) => Err(format!("{}: {error}", path.display())),
         }
     }
@@ -313,7 +392,8 @@ impl LayerFs {
             arguments.push("--writeback");
         }
         let allow_other = ["config", "--type=bool", "--get", "layerfs.allowOther"];
-        if git::output(git::at(common), &allow_other).is_ok_and(|value| value == "true") {
+        let allowed = self.git.at(common).output(&allow_other);
+        if allowed.is_ok_and(|value| value == "true") {
             arguments.push("--allow-other");
         }
         self.call_in_scope(&arguments)?;
@@ -347,9 +427,9 @@ impl LayerFs {
         }
     }
 
-    pub fn commit(&self, name: &str, message: &str) -> Result<()> {
-        self.call(&["workspace", "commit", &handle(name), "-m", message])?;
-        Ok(())
+    pub fn commit(&self, name: &str, message: &str) -> std::result::Result<(), Refusal> {
+        self.call(&["workspace", "commit", &handle(name), "-m", message])
+            .map(drop)
     }
 
     /// Whether files of the Workspace `name` other than `.git` differ from its last commit.
@@ -372,12 +452,17 @@ impl LayerFs {
             .map(drop)
     }
 
+    /// [`Self::compact`] without waiting for LayerFS to close the Store.
+    pub fn compact_now(&self, store: &str) -> std::result::Result<(), Refusal> {
+        self.call(&["store", "compact", store]).map(drop)
+    }
+
     /// Give back the space of what no Branch of `store` has. Nothing of it may be mounted.
     pub fn compact(&self, store: &str) -> Result<()> {
         let end = Instant::now() + COMPACT_WAIT;
         loop {
-            match self.call(&["store", "compact", store]) {
-                Ok(_) => return Ok(()),
+            match self.compact_now(store) {
+                Ok(()) => return Ok(()),
                 // The daemon of the last mount may still be ending, with the Store open.
                 Err(refusal)
                     if matches!(refusal.kind.as_str(), "Busy" | "Conflict")
@@ -498,7 +583,10 @@ pub fn lock_within(path: &Path, limit: Duration) -> Result<File> {
             Ok(()) => return Ok(file),
             Err(TryLockError::Error(error)) => return Err(named(error)),
             Err(TryLockError::WouldBlock) if Instant::now() >= end => {
-                return Err("another git-layerfs command is running in this repository".to_owned());
+                return Err(
+                    "another git-layerfs command is running in this repository; try again"
+                        .to_owned(),
+                );
             }
             Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
         }
@@ -526,4 +614,73 @@ pub fn unique(prefix: &str) -> String {
         .as_nanos();
     let count = COUNT.fetch_add(1, Ordering::Relaxed);
     format!("{prefix}-{time:x}-{:x}-{count:x}", std::process::id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layerfs(script: &str, folder: &Path) -> LayerFs {
+        let program = folder.join("layerfs");
+        // Written by another process: one that this starts meanwhile, in another test, would
+        // have the file open for writing, and then it cannot be run.
+        let mut write = Command::new("sh");
+        write
+            .args(["-c", "cat > \"$1\"; chmod +x \"$1\"", "sh"])
+            .arg(&program);
+        let text = format!("#!/bin/sh\n{script}\n");
+        process::run(&mut write, text.as_bytes(), LIMIT).unwrap();
+        LayerFs::with(Settings {
+            program,
+            ..Settings::new(folder)
+        })
+    }
+
+    fn refusal(script: &str) -> Refusal {
+        let folder = tempfile::tempdir().unwrap();
+        let layerfs = layerfs(script, folder.path());
+        let program = Command::new(&layerfs.program);
+        let limit = Duration::from_millis(300);
+        layerfs
+            .answer_within(program, &["home", "init"], limit)
+            .unwrap_err()
+    }
+
+    #[test]
+    fn a_refusal_says_what_layerfs_said_and_whether_that_is_certain() {
+        let busy =
+            refusal(r#"echo warning >&2; echo '{"error":"Busy","message":"in use"}' >&2; exit 1"#);
+        assert_eq!((&*busy.kind, &*busy.message), ("Busy", "in use"));
+        assert!(busy.is_certain() && busy.is_for_now());
+
+        let plain = refusal("echo boom >&2; exit 1");
+        assert_eq!((&*plain.kind, &*plain.message), ("", "boom"));
+        assert!(!plain.is_certain());
+
+        let unreadable = refusal("echo no json");
+        assert_eq!(unreadable.kind, BAD_ANSWER);
+        assert!(!unreadable.is_certain());
+    }
+
+    #[test]
+    fn a_hanging_layerfs_is_stopped() {
+        let hanging = refusal("sleep 600");
+        assert_eq!(hanging.kind, TIMED_OUT);
+        assert!(!hanging.is_certain() && hanging.is_for_now());
+    }
+
+    #[test]
+    fn a_missing_layerfs_is_said_to_be_missing() {
+        let folder = tempfile::tempdir().unwrap();
+        let layerfs = LayerFs::with(Settings {
+            program: folder.path().join("none"),
+            ..Settings::new(folder.path())
+        });
+        let refusal = layerfs.call(&["home", "init"]).unwrap_err();
+        assert!(
+            refusal.message.contains("install official LayerFS"),
+            "{refusal:?}"
+        );
+        assert!(refusal.is_certain());
+    }
 }

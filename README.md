@@ -59,6 +59,25 @@ git layerfs remove ../feature
 
 `warm` copies **every** ignored file, so also a `.env` with secrets. Run it in a worktree whose ignored files the others may have.
 
+## Use it as a library
+
+A Rust program that manages worktrees itself can do so without the command:
+
+```toml
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+git-layerfs = { git = "https://github.com/KirisameLonnet/git-layerfs", rev = "<commit>" }
+```
+
+```rust
+let worktrees = git_layerfs::Worktrees::new(git_layerfs::Settings::new("/data/my-program/layerfs"));
+worktrees.mount_all()?;                                     // when the program starts
+worktrees.add(repository, path, &["-b", "feature", "main"])?;
+worktrees.maintain()?;                                      // every few minutes
+worktrees.remove(Some(repository), path, false)?;
+```
+
+`cargo doc --open` describes each call. The library reads no `layerfs.*` settings except `layerfs.allowOther`, prints nothing (messages go to the [`log`](https://docs.rs/log) crate), and gives every program it runs a time limit. The worktrees of a program and those of the command are apart, because each has its own LayerFS data.
+
 ## One Store for several repositories
 
 Files that several repositories have in common are stored once if the repositories use the same Store. It can also be a PostgreSQL database:
@@ -114,7 +133,7 @@ cargo test
 cargo build && tests/all.sh /folder/with/layerfs-and-layerfs-daemon
 ```
 
-The second one uses a real LayerFS in folders of its own, kills its daemons, and takes about 80 seconds. `KEEPS=1` is for a LayerFS that keeps uncommitted changes when its daemon dies.
+The first one has a script in the place of LayerFS. The second one uses a real LayerFS in folders of its own, kills its daemons, and takes about 80 seconds. `KEEPS=1` is for a LayerFS that keeps uncommitted changes when its daemon dies.
 
 ## License
 
