@@ -14,6 +14,9 @@ use linux as system;
 #[cfg(target_os = "macos")]
 use macos as system;
 
+/// How long a daemon has to answer. macOS itself takes 8 seconds for one that has ended.
+const ANSWER_LIMIT: Duration = Duration::from_secs(20);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Unmounted,
@@ -33,7 +36,23 @@ pub fn state(path: &Path) -> Result<State> {
     if !entry.layerfs {
         return Ok(State::Foreign);
     }
-    system::answers(&entry.path).map(|answers| if answers { State::Live } else { State::Dead })
+    let state = |answers| if answers { State::Live } else { State::Dead };
+    answers_in_time(entry.path).map(state)
+}
+
+/// Whether the daemon behind the mount at `path` runs. An error when that is not certain in time.
+fn answers_in_time(path: PathBuf) -> Result<bool> {
+    let shown = path.display().to_string();
+    let (send, answer) = std::sync::mpsc::channel();
+    // The system waits as long as a daemon hangs, and nothing can stop that but the end of it.
+    std::thread::Builder::new()
+        .spawn(move || send.send(system::answers(&path)))
+        .map_err(|error| format!("{shown}: {error}"))?;
+    answer.recv_timeout(ANSWER_LIMIT).unwrap_or_else(|_| {
+        Err(format!(
+            "{shown}: its LayerFS daemon runs but does not answer"
+        ))
+    })
 }
 
 /// Whether a LayerFS mount is at `path`, whatever its daemon does. This does not use the mount.
@@ -117,34 +136,19 @@ fn table() -> Result<Vec<Entry>> {
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod linux {
-    use std::time::Duration;
-
     use super::{Entry, Path, Result};
 
-    /// How long a daemon has to answer.
-    const LIMIT: Duration = Duration::from_secs(10);
     /// `ENOTCONN`: the FUSE server behind a mount is gone.
     const NOT_CONNECTED: i32 = 107;
 
     pub const DETACH: (&str, &[&str]) = ("fusermount3", &["-u", "-z", "--"]);
 
-    /// Whether the daemon behind the mount at `path` runs. An error when it does not answer.
+    /// Whether the daemon behind the mount at `path` runs.
     pub fn answers(path: &Path) -> Result<bool> {
         // Opening the folder asks the daemon. The kernel can answer a `stat` from its cache, also
-        // for a daemon that has just ended. It waits as long as a daemon hangs, so a thread asks.
-        let (send, opened) = std::sync::mpsc::channel();
-        let folder = path.to_owned();
-        std::thread::Builder::new()
-            .spawn(move || send.send(std::fs::read_dir(folder).map(drop)))
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        let opened = opened.recv_timeout(LIMIT).map_err(|_| {
-            format!(
-                "{}: its LayerFS daemon runs but does not answer",
-                path.display()
-            )
-        })?;
-        match opened {
-            Ok(()) => Ok(true),
+        // for a daemon that has just ended.
+        match std::fs::read_dir(path) {
+            Ok(_) => Ok(true),
             Err(error) if error.raw_os_error() == Some(NOT_CONNECTED) => Ok(false),
             Err(error) => Err(format!("{}: {error}", path.display())),
         }

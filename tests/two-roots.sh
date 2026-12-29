@@ -28,7 +28,7 @@ ok "the other saves it" other sync --all
 for pid in $(daemons); do kill -STOP "$pid"; done
 no "with LayerFS hanging nobody waits to learn whose it is" timeout 20 git layerfs remove --force "$b1"
 is "and the answer is the same" "$(grep -c "$work/other data" "$work/log")" 1
-no "nor for ever to remove one's own" timeout 30 git layerfs remove --force "$a1"
+no "nor for ever to remove one's own" timeout 60 git layerfs remove --force "$a1"
 is "it says why" "$(grep -c 'does not answer' "$work/log")" 1
 for pid in $(daemons); do kill -CONT "$pid"; done
 
