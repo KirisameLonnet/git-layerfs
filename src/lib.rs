@@ -44,6 +44,7 @@ mod upkeep;
 mod worktree;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use layerfs::LayerFs;
 
@@ -65,23 +66,29 @@ impl std::error::Error for Error {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// Folder for the LayerFS data and the list of repositories. It is made when it is needed, and
-    /// must be on a file system of this computer. The command `git layerfs` has another one, so
-    /// neither mounts or removes the worktrees of the other.
+    /// must be on a file system of this computer.
+    ///
+    /// The command `git layerfs` has another one, as other programs do. Several can add worktrees
+    /// to one repository. Each mounts, saves and removes only its own.
     pub root: PathBuf,
     /// The `layerfs` program.
     pub program: PathBuf,
     /// `LAYERFS_BUILD`, for a LayerFS that was not installed.
     pub build: Option<PathBuf>,
+    /// How long [`Worktrees::remove`] waits for another call that has the repository before it
+    /// fails.
+    pub wait: Duration,
 }
 
 impl Settings {
-    /// Settings with the data in `root` and the `layerfs` on `PATH`.
+    /// Settings with the data in `root`, the `layerfs` on `PATH`, and a minute to wait.
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
             program: "layerfs".into(),
             build: None,
+            wait: Duration::from_secs(60),
         }
     }
 }
@@ -104,7 +111,8 @@ impl Worktrees {
         }
     }
 
-    /// Whether a worktree was ever added. Without one no other call has anything to do.
+    /// Whether a worktree was ever added with this data. Without one there is nothing to mount or
+    /// maintain. [`Self::has`] and [`Self::remove`] also know the worktrees of other programs.
     #[must_use]
     pub fn is_used(&self) -> bool {
         self.layerfs.is_used()
@@ -134,14 +142,14 @@ impl Worktrees {
             .map_err(Error)
     }
 
-    /// Whether the worktree at `path` is one of these, mounted or not.
+    /// Whether the files of the worktree at `path` are in LayerFS, mounted or not. They can be
+    /// those of another program that uses this library, or of the command.
     ///
-    /// `repository` is a folder of its repository, if that is known. Without it, every repository
-    /// that has such worktrees is asked.
+    /// `repository` is a folder of its repository, if that is known. Every repository that this
+    /// data has worktrees of is asked too. This waits for no other call.
     ///
     /// # Errors
-    /// When that cannot be told now, as when a long call has the repository. Then do not delete
-    /// the folder: its files may only be in LayerFS.
+    /// When that cannot be told. Then do not delete the folder: its files may only be in LayerFS.
     pub fn has(&self, repository: Option<&Path>, path: &Path) -> std::result::Result<bool, Error> {
         worktree::is_ours(&self.layerfs, repository, path).map_err(Error)
     }
@@ -152,11 +160,12 @@ impl Worktrees {
     /// [`Self::has`].
     ///
     /// # Returns
-    /// `false` when it is not one of these, as an ordinary Git worktree. Then nothing was done.
+    /// `false` when [`Self::has`] says so, as for an ordinary Git worktree. Then nothing was done.
     ///
     /// # Errors
-    /// When the worktree is in use, or it is not certain that it can be deleted. Then it keeps its
-    /// files.
+    /// When the worktree is in use, belongs to another program, or it is not certain that it can be
+    /// deleted, and when another call has the repository for longer than [`Settings::wait`]. Then
+    /// it keeps its files.
     pub fn remove(
         &self,
         repository: Option<&Path>,
@@ -166,16 +175,17 @@ impl Worktrees {
         worktree::remove_found(&self.layerfs, repository, path, force).map_err(Error)
     }
 
-    /// Delete the registrations of worktrees whose folder is gone and of calls that were killed,
-    /// and run `git worktree prune`. Worktrees whose files may still be in LayerFS stay.
+    /// Run `git worktree prune`, then delete the registrations of LayerFS worktrees whose folder is
+    /// gone and of calls that were killed. Worktrees whose files may still be in LayerFS stay.
     ///
     /// # Errors
-    /// When a registration could not be deleted, or another call has the repository.
+    /// When something could not be deleted, or another call has the repository for more than a few
+    /// seconds. What Git can prune by itself is done even then.
     pub fn prune(&self, repository: &Path) -> std::result::Result<(), Error> {
         worktree::prune(&self.layerfs, Some(repository), &args::Prune::default()).map_err(Error)
     }
 
-    /// Mount every worktree that is not mounted, as after a reboot.
+    /// Mount every worktree of this data that is not mounted, as after a reboot.
     ///
     /// After a crash of LayerFS a worktree has the files of the last [`Self::maintain`], or, if Git
     /// has committed or staged something since, those of HEAD. Changes that this replaces go to

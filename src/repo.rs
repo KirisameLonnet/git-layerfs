@@ -69,6 +69,9 @@ pub struct Record {
     pub common: PathBuf,
     /// Name of the LayerFS home that has the Store.
     pub home: String,
+    /// The folder that home was in at the last mount. Records of version 0.1 do not have it.
+    #[serde(default)]
+    pub root: Option<PathBuf>,
     pub store: String,
     /// Its LayerFS Branch, which also names its Workspace.
     pub branch: String,
@@ -245,6 +248,9 @@ impl Worktree {
 pub struct Repo {
     pub git: Git,
     pub common: PathBuf,
+    /// The LayerFS home in use, if there is one.
+    home: Option<String>,
+    /// Folder of what that home has for this repository; see [`state_folder`].
     folder: PathBuf,
     /// Held for as long as this value lives: one command changes a repository at a time.
     _lock: File,
@@ -258,28 +264,33 @@ struct StoreRecord {
 }
 
 impl Repo {
-    pub fn open(git: Git, common: PathBuf) -> Result<Self> {
-        Self::with(git, common, layerfs::lock)
+    pub fn open(layerfs: &LayerFs, common: PathBuf) -> Result<Self> {
+        Self::with(layerfs, common, layerfs::lock)
     }
 
     /// Open the repository unless another command keeps it for longer than `limit`.
-    pub fn open_within(git: Git, common: PathBuf, limit: Duration) -> Result<Self> {
-        Self::with(git, common, |path| layerfs::lock_within(path, limit))
+    pub fn open_within(layerfs: &LayerFs, common: PathBuf, limit: Duration) -> Result<Self> {
+        Self::with(layerfs, common, |path| layerfs::lock_within(path, limit))
     }
 
-    /// Whether the repository at `common` was ever opened.
-    pub fn is_used(common: &Path) -> bool {
-        common.join("layerfs/lock").is_file()
-    }
-
-    fn with(git: Git, common: PathBuf, lock: impl FnOnce(&Path) -> Result<File>) -> Result<Self> {
-        let folder = common.join("layerfs");
-        fs::create_dir_all(folder.join("removed"))
-            .map_err(|error| format!("{}: {error}", folder.display()))?;
-        let lock = lock(&folder.join("lock"))?;
+    fn with(
+        layerfs: &LayerFs,
+        common: PathBuf,
+        lock: impl FnOnce(&Path) -> Result<File>,
+    ) -> Result<Self> {
+        let make = |folder: &Path| {
+            fs::create_dir_all(folder).map_err(|error| format!("{}: {error}", folder.display()))
+        };
+        let shared = common.join("layerfs");
+        make(&shared)?;
+        let lock = lock(&shared.join("lock"))?;
+        let home = layerfs.home();
+        let folder = state_folder(&common, home.as_deref());
+        make(&folder.join("removed"))?;
         Ok(Self {
-            git,
+            git: layerfs.git,
             common,
+            home,
             folder,
             _lock: lock,
         })
@@ -291,9 +302,10 @@ impl Repo {
         is_of(common, &self.common)
     }
 
-    /// This repository's LayerFS home and Store, created at first use.
+    /// This repository's LayerFS home and Store, which is created at first use. The home must have
+    /// been there when the repository was opened; see [`LayerFs::prepare`].
     pub fn store(&self, layerfs: &LayerFs) -> Result<(String, String)> {
-        let home = layerfs.prepare(&self.common)?;
+        let home = self.home.clone().ok_or("there is no LayerFS home")?;
         let path = self.folder.join("store.json");
         let known = load::<StoreRecord>(&path)?
             .filter(|known| known.home == home && self.is_ours(&known.common));
@@ -539,7 +551,6 @@ impl Repo {
             match layerfs.knows(&store, &name) {
                 Ok(true) => drop(layerfs.unmount(&name)),
                 Ok(false) => {}
-                // The Store can be in another LayerFS home, whose program removes the Branch.
                 Err(_) => continue,
             }
             if layerfs.remove_branch(&store, &name).is_ok() {
@@ -624,13 +635,9 @@ impl Repo {
         let mut found = Vec::new();
         for name in names(&folder)? {
             let git_dir = folder.join(name);
-            let locked = fs::read_to_string(git_dir.join("locked"));
-            if git_dir.join("layerfs.json").exists()
-                || !locked.is_ok_and(|reason| reason.trim_end() == LOCK_REASON)
-            {
-                continue;
+            if !git_dir.join("layerfs.json").exists() && has_our_lock(&git_dir) {
+                found.extend(folder_of(&git_dir));
             }
-            found.extend(folder_of(&git_dir));
         }
         Ok(found)
     }
@@ -659,12 +666,60 @@ fn is_of(known: &Path, common: &Path) -> bool {
     known == common || folder(known).is_none_or(|known| Some(known) == folder(common))
 }
 
+/// The folder in which the LayerFS home `home` keeps what it has for the repository at `common`:
+/// its Store, the starting point of new worktrees, and Branches to remove.
+///
+/// Programs with LayerFS data of their own can use one repository, and what one of them writes
+/// means nothing in the home of another. The first has the folder that every version knows.
+fn state_folder(common: &Path, home: Option<&str>) -> PathBuf {
+    let first = common.join("layerfs");
+    let Some(home) = home else {
+        return first;
+    };
+    let own = first.join("homes").join(home);
+    match load::<StoreRecord>(&first.join("store.json")) {
+        Ok(Some(known)) if known.home != home => own,
+        Ok(None) if own.is_dir() => own,
+        // A damaged one is reported by who needs the Store.
+        _ => first,
+    }
+}
+
+/// Whether Git has a worktree of this tool at `path` in the repository at `common`, also when its
+/// record is damaged or was not written yet.
+///
+/// This does not wait for the lock: another call can have it for long, and nobody should wait to
+/// learn that a worktree is an ordinary one.
+pub fn has_worktree_at(common: &Path, path: &Path) -> Result<bool> {
+    let folder = common.join("worktrees");
+    for name in names(&folder)? {
+        let git_dir = folder.join(name);
+        let record = load::<Record>(&git_dir.join("layerfs.json"));
+        let recorded = match &record {
+            Ok(Some(record)) if !is_of(&record.common, common) => continue,
+            Ok(Some(record)) => Some(record.path.as_path()),
+            Ok(None) if !has_our_lock(&git_dir) => continue,
+            Ok(None) | Err(_) => None,
+        };
+        if recorded == Some(path) || folder_of(&git_dir).as_deref() == Some(path) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether Git's lock on the registration `git_dir` is the one this tool sets.
+fn has_our_lock(git_dir: &Path) -> bool {
+    let reason = fs::read_to_string(git_dir.join("locked"));
+    reason.is_ok_and(|reason| reason.trim_end() == LOCK_REASON)
+}
+
 /// [`Repo::existing_store`] of the repository at `common`, without waiting for its lock.
 pub fn store_at(common: &Path, layerfs: &LayerFs) -> Result<Option<String>> {
     let Some(home) = layerfs.home() else {
         return Ok(None);
     };
-    let known = load::<StoreRecord>(&common.join("layerfs/store.json"))?
+    let known = load::<StoreRecord>(&state_folder(common, Some(&home)).join("store.json"))?
         .filter(|known| known.home == home && is_of(&known.common, common));
     Ok(known.map(|known| known.store))
 }
@@ -679,7 +734,7 @@ pub fn candidates(path: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn in_resolved_parent(path: &Path) -> Option<PathBuf> {
+pub fn in_resolved_parent(path: &Path) -> Option<PathBuf> {
     let absolute = std::path::absolute(path).ok()?;
     let name = absolute.file_name()?;
     // The parent is gone too when a folder of several worktrees was moved.

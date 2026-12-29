@@ -76,7 +76,7 @@ worktrees.maintain()?;                                      // every few minutes
 worktrees.remove(Some(repository), path, false)?;
 ```
 
-`cargo doc --open` describes each call. The library reads no `layerfs.*` settings except `layerfs.allowOther`, prints nothing (messages go to the [`log`](https://docs.rs/log) crate), and gives every program it runs a time limit. The worktrees of a program and those of the command are apart, because each has its own LayerFS data.
+`cargo doc --open` describes each call. The library reads no `layerfs.*` settings except `layerfs.allowOther`, prints nothing (messages go to the [`log`](https://docs.rs/log) crate), and gives every program it runs a time limit. Every program has its own LayerFS data, and so has the command. They can add worktrees to the same repository; each mounts, saves and removes only its own.
 
 ## One Store for several repositories
 

@@ -24,7 +24,7 @@ mounted() {
 }
 # These tools take other options on macOS.
 size() { wc -c < "$1" | xargs; }
-mtimes() { if [ $macos = 1 ]; then stat -f '%N %Fm' "$@"; else stat -c '%n %.9Y' "$@"; fi; }
+mtimes() { if [ $macos = 1 ]; then /usr/bin/stat -f '%N %Fm' "$@"; else stat -c '%n %.9Y' "$@"; fi; }
 mounts() { mounted | wc -l | xargs; }
 is_mounted() { [ "$(mounted | grep -cxF "$1")" = 1 ]; }
 # As a user would, and by force.

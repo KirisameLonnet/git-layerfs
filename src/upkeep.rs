@@ -10,15 +10,15 @@ use std::time::{Duration, SystemTime};
 
 use crate::Result;
 use crate::args;
-use crate::layerfs::{LayerFs, store_of, unique};
+use crate::layerfs::{LayerFs, SHORT_WAIT, store_of, unique};
 use crate::mounts::{self, State};
 use crate::repo::{Files, Repo, STAGING, Worktree, copy_index, store_at};
-use crate::worktree::{PLAIN_INDEX, SHORT_WAIT, git_state, is_sparse, mount_one};
+use crate::worktree::{PLAIN_INDEX, data_elsewhere, git_state, is_sparse, mount_one};
 
 /// Let new worktrees start from the ignored files of a worktree, such as `target/`, and the
 /// files of its HEAD.
 pub fn warm(layerfs: &LayerFs, warm: &args::Warm) -> Result<()> {
-    let repo = Repo::open(layerfs.git, layerfs.git.common_dir(None)?)?;
+    let repo = Repo::open(layerfs, layerfs.git.common_dir(None)?)?;
     let mut worktree = ready(layerfs, &repo, &warm.path)?;
     if is_sparse(&worktree) {
         return Err(format!(
@@ -102,7 +102,7 @@ pub fn sync(layerfs: &LayerFs, sync: &args::Sync) -> Result<()> {
         args::SyncTarget::One(path) => path,
         args::SyncTarget::All => return sync_all(layerfs, sync),
     };
-    let repo = Repo::open(layerfs.git, layerfs.git.common_dir(None)?)?;
+    let repo = Repo::open(layerfs, layerfs.git.common_dir(None)?)?;
     let mut worktree = ready(layerfs, &repo, path)?;
     sync_one(layerfs, &mut worktree, sync)
 }
@@ -117,7 +117,7 @@ fn sync_all(layerfs: &LayerFs, sync: &args::Sync) -> Result<()> {
         if !common.is_dir() {
             continue;
         }
-        let repo = match Repo::open(layerfs.git, common.clone()) {
+        let repo = match Repo::open(layerfs, common.clone()) {
             Ok(repo) => repo,
             Err(error) => {
                 report(&common, error);
@@ -129,6 +129,9 @@ fn sync_all(layerfs: &LayerFs, sync: &args::Sync) -> Result<()> {
             Vec::new()
         });
         for mut worktree in worktrees {
+            if data_elsewhere(layerfs, &worktree).is_some() {
+                continue;
+            }
             let done = match (is_ready(layerfs, &worktree), &worktree.record.files) {
                 (Ok(true), _) => sync_one(layerfs, &mut worktree, sync),
                 // Nothing changes in it.
@@ -230,7 +233,7 @@ pub fn maintain(layerfs: &LayerFs) -> Result<()> {
             continue;
         }
         // Another call has it, and maybe for long. The next time comes.
-        let Ok(repo) = Repo::open_within(layerfs.git, common.clone(), SHORT_WAIT) else {
+        let Ok(repo) = Repo::open_within(layerfs, common.clone(), SHORT_WAIT) else {
             continue;
         };
         let worktrees = repo.worktrees().map_err(|error| report(&common, error));
@@ -351,7 +354,7 @@ fn gc_store(layerfs: &LayerFs, store: &str, repositories: &[PathBuf]) -> Result<
     };
     // Others need not be free, or in order.
     for common in repositories.iter().filter(|common| uses(common)) {
-        let repo = Repo::open(layerfs.git, common.clone())?;
+        let repo = Repo::open(layerfs, common.clone())?;
         let used = repo.existing_store(layerfs)?;
         if let Some(used) = used.filter(|used| store_of(used) == store) {
             repos.push((repo, used));

@@ -4,11 +4,12 @@
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use git_layerfs::{Settings, Worktrees};
 
 const LAYERFS: &str = r#"#!/bin/sh
-here=$(dirname "$0"); known="$here/known"; mkdir -p "$known"
+here=$(dirname "$0"); known="$LAYERFS_ROOT/known"; mkdir -p "$known"
 echo "$*" >> "$here/log"
 refuse() { echo "{\"error\":\"$1\",\"message\":\"$1\"}" >&2; exit 1; }
 case "$1 $2" in
@@ -16,11 +17,22 @@ case "$1 $2" in
     while [ "$1" != --name ]; do shift; done; touch "$known/$2"; echo '{}' ;;
   "workspace unmount") [ -e "$here/busy" ] && refuse Busy
     rm -f "$known/${3#host:}"; echo '{}' ;;
+  "branch remove") [ -e "$here/held" ] && refuse Busy
+    echo '{}' ;;
   "workspace list") printf '{"items":['; comma=
     for it in $(ls "$known"); do printf '%s{"workspace":"host:%s"}' "$comma" "$it"; comma=,; done; echo ']}' ;;
   *) echo '{}' ;;
 esac
 "#;
+
+/// A program that has its LayerFS data in `data` below `folder`.
+fn program_with(folder: &Path, data: &str) -> Worktrees {
+    Worktrees::new(Settings {
+        program: folder.join("layerfs"),
+        wait: Duration::from_millis(200),
+        ..Settings::new(folder.join(data))
+    })
+}
 
 struct Fixture {
     folder: tempfile::TempDir,
@@ -38,10 +50,7 @@ impl Fixture {
             .args([program.as_os_str(), LAYERFS.as_ref()])
             .status();
         assert!(written.unwrap().success());
-        let worktrees = Worktrees::new(Settings {
-            program,
-            ..Settings::new(folder.path().join("data"))
-        });
+        let worktrees = program_with(folder.path(), "data");
         let fixture = Self { folder, worktrees };
         fs::create_dir(fixture.repository()).unwrap();
         fixture.git(&["init", "-q", "-b", "main"]);
@@ -71,8 +80,12 @@ impl Fixture {
     }
 
     fn add(&self, name: &str) -> PathBuf {
+        self.add_with(&self.worktrees, name)
+    }
+
+    fn add_with(&self, worktrees: &Worktrees, name: &str) -> PathBuf {
         let path = self.path(name);
-        self.worktrees
+        worktrees
             .add(
                 &self.repository(),
                 &path,
@@ -96,11 +109,25 @@ impl Fixture {
         git_dir.join("layerfs.json")
     }
 
+    fn edit_record(&self, name: &str, key: &str, value: serde_json::Value) {
+        let bytes = fs::read(self.record(name)).unwrap();
+        let mut record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        record[key] = value;
+        fs::write(self.record(name), record.to_string()).unwrap();
+    }
+
+    /// As when another call has the repository, until the file is dropped.
+    fn lock(&self) -> File {
+        let lock = File::open(self.repository().join(".git/layerfs/lock")).unwrap();
+        lock.lock().unwrap();
+        lock
+    }
+
     /// As after a reboot: nothing is mounted, and LayerFS knows no Workspace.
     fn reboot(&self, path: &Path) {
         fs::remove_dir_all(path).unwrap();
         fs::create_dir(path).unwrap();
-        fs::remove_dir_all(self.path("known")).unwrap();
+        fs::remove_dir_all(self.path("data/layerfs/known")).unwrap();
     }
 
     fn calls(&self) -> String {
@@ -166,32 +193,119 @@ fn an_ordinary_worktree_is_left_alone() {
     assert!(path.join("file").exists());
 }
 
+#[test]
+fn only_the_removal_of_its_own_worktrees_waits_for_another_call() {
+    let test = Fixture::new();
+    let path = test.add("ours");
+    let plain = test.path("plain");
+    test.git(&["worktree", "add", "-q", plain.to_str().unwrap()]);
+    let patient = Worktrees::new(Settings {
+        program: test.path("layerfs"),
+        wait: Duration::from_secs(600),
+        ..Settings::new(test.path("data"))
+    });
+    let lock = test.lock();
+    let start = Instant::now();
+    for repository in [Some(test.repository()), None] {
+        let repository = repository.as_deref();
+        assert!(patient.has(repository, &path).unwrap());
+        assert!(!patient.has(repository, &plain).unwrap());
+        assert!(!patient.remove(repository, &plain, true).unwrap());
+    }
+    assert!(start.elapsed() < Duration::from_secs(300));
+
+    let refused = test.worktrees.remove(None, &path, true).unwrap_err();
+    assert!(refused.to_string().contains("try again"), "{refused}");
+    assert!(path.join("file").exists() && test.is_registered(&path));
+    drop(lock);
+    assert!(test.worktrees.remove(None, &path, true).unwrap());
+}
+
 /// An answer of "not ours" would let the caller delete the folder.
 #[test]
-fn it_is_an_error_when_the_owner_is_unknown() {
+fn a_worktree_with_a_damaged_record_is_kept() {
     let test = Fixture::new();
     let path = test.add("ours");
     test.reboot(&path);
-    let lock = File::open(test.repository().join(".git/layerfs/lock")).unwrap();
-    lock.lock().unwrap();
-    // Each call waits a few seconds for the lock.
-    std::thread::scope(|scope| {
-        for repository in [Some(test.repository()), None] {
-            let (test, path) = (&test, &path);
-            let same = repository.clone();
-            scope.spawn(move || assert!(test.worktrees.has(same.as_deref(), path).is_err()));
-            scope.spawn(move || {
-                let removed = test.worktrees.remove(repository.as_deref(), path, true);
-                assert!(removed.is_err());
-            });
-        }
-    });
-    drop(lock);
-
     fs::write(test.record("ours"), "damaged").unwrap();
-    assert!(test.worktrees.has(None, &path).is_err());
+    assert!(test.worktrees.has(None, &path).unwrap());
     assert!(test.worktrees.remove(None, &path, true).is_err());
     assert!(test.is_registered(&path));
+}
+
+#[test]
+fn a_worktree_is_found_when_the_wrong_repository_is_given() {
+    let test = Fixture::new();
+    let path = test.add("ours");
+    let wrong = test.path("wrong");
+    let made = Command::new("git")
+        .args(["init", "-q"])
+        .arg(&wrong)
+        .status();
+    assert!(made.unwrap().success());
+    for repository in [wrong, test.path("missing")] {
+        assert!(test.worktrees.has(Some(&repository), &path).unwrap());
+    }
+    // Another program does not know the repository, but the folder does.
+    let other = program_with(test.folder.path(), "other");
+    assert!(other.has(None, &path).unwrap());
+}
+
+#[test]
+fn programs_with_their_own_data_share_a_repository() {
+    let test = Fixture::new();
+    let other = program_with(test.folder.path(), "other");
+    let first = test.add("first");
+    let theirs = test.add_with(&other, "theirs");
+    test.add("second");
+    test.add_with(&other, "more");
+    let count = |call: &str| {
+        let calls = test.calls();
+        calls.lines().filter(|line| line.starts_with(call)).count()
+    };
+    // Each has one Store and one starting point, however they take turns.
+    assert_eq!(count("store create"), 2, "{}", test.calls());
+    let bases = |line: &&str| line.starts_with("branch fork") && line.contains("--shallow");
+    assert_eq!(test.calls().lines().filter(bases).count(), 2);
+
+    // What one could not remove yet is still known to it after the other has cleaned up.
+    fs::write(test.path("held"), "").unwrap();
+    assert!(test.worktrees.remove(None, &first, true).unwrap());
+    fs::remove_file(test.path("held")).unwrap();
+    let before = count("branch remove");
+    other.prune(&test.repository()).unwrap();
+    assert_eq!(count("branch remove"), before);
+    test.worktrees.prune(&test.repository()).unwrap();
+    assert_eq!(count("branch remove"), before + 1);
+
+    // Nobody else can end its mount, or knows whether its files are needed.
+    let repository = test.repository();
+    assert!(test.worktrees.has(Some(&repository), &theirs).unwrap());
+    let refused = test.worktrees.remove(Some(&repository), &theirs, true);
+    assert!(refused.unwrap_err().to_string().contains("other"));
+    fs::remove_dir_all(&theirs).unwrap();
+    fs::create_dir(&theirs).unwrap();
+    assert!(
+        test.worktrees
+            .remove(Some(&repository), &theirs, true)
+            .is_err()
+    );
+    let mounts = count("workspace mount");
+    test.reboot(&test.path("second"));
+    test.worktrees.mount_all().unwrap();
+    assert_eq!(count("workspace mount"), mounts + 1);
+    fs::remove_dir(&theirs).unwrap();
+    test.worktrees.prune(&repository).unwrap();
+    assert!(test.is_registered(&theirs));
+
+    // Without its data only the registration is left.
+    fs::remove_dir_all(test.path("other")).unwrap();
+    assert!(
+        test.worktrees
+            .remove(Some(&repository), &theirs, true)
+            .unwrap()
+    );
+    assert!(!test.is_registered(&theirs));
 }
 
 #[test]
@@ -227,21 +341,28 @@ fn an_unmounted_folder_is_read_only_until_it_is_mounted() {
 fn prune_keeps_what_only_layerfs_has() {
     let test = Fixture::new();
     let (saved, unsaved, others) = (test.add("saved"), test.add("unsaved"), test.add("others"));
-    let edit = |name: &str, key: &str, value: serde_json::Value| {
-        let mut record: serde_json::Value =
-            serde_json::from_slice(&fs::read(test.record(name)).unwrap()).unwrap();
-        record[key] = value;
-        fs::write(test.record(name), record.to_string()).unwrap();
-    };
     let time = serde_json::json!({"secs_since_epoch": 1, "nanos_since_epoch": 0});
-    edit("saved", "stamp", time);
-    edit("others", "home", "home-of-another-program".into());
+    test.edit_record("saved", "stamp", time);
+    test.edit_record("others", "home", "home-that-is-gone".into());
     for path in [&saved, &unsaved, &others] {
         fs::remove_dir_all(path).unwrap();
     }
-    fs::remove_dir_all(test.path("known")).unwrap();
+    fs::remove_dir_all(test.path("data/layerfs/known")).unwrap();
 
     test.worktrees.prune(&test.repository()).unwrap();
     assert!(test.is_registered(&saved) && test.is_registered(&others));
     assert!(!test.is_registered(&unsaved));
+}
+
+#[test]
+fn prune_does_the_work_of_git_when_layerfs_fails() {
+    let test = Fixture::new();
+    test.add("ours");
+    let plain = test.path("plain");
+    test.git(&["worktree", "add", "-q", plain.to_str().unwrap()]);
+    fs::remove_dir_all(&plain).unwrap();
+    // Reading this note fails.
+    fs::create_dir(test.repository().join(".git/layerfs/removed/w-1")).unwrap();
+    assert!(test.worktrees.prune(&test.repository()).is_err());
+    assert!(!test.is_registered(&plain));
 }

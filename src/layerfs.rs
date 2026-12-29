@@ -24,6 +24,8 @@ const MACHINE: &str = if cfg!(target_os = "macos") {
 } else {
     "linux-host"
 };
+/// How long a call waits for another one when its caller has little time, or can try again.
+pub const SHORT_WAIT: Duration = Duration::from_secs(5);
 /// How long `compact` waits for a daemon that is ending.
 const COMPACT_WAIT: Duration = Duration::from_secs(3);
 
@@ -73,6 +75,8 @@ pub struct LayerFs {
     build: Option<PathBuf>,
     /// Folder of this tool: the LayerFS root, and the list of repositories.
     root: PathBuf,
+    /// How long `remove` of the library waits for another call.
+    pub wait: Duration,
     /// Store for the projects of new repositories; each gets one of its own without it.
     store: Option<String>,
 }
@@ -97,6 +101,7 @@ impl LayerFs {
                 .unwrap_or_else(|| "layerfs".into()),
             build: git.config_path("layerfs.build"),
             root,
+            wait: SHORT_WAIT,
             store: git.config("layerfs.store", &[]),
         })
     }
@@ -108,6 +113,7 @@ impl LayerFs {
             program: settings.program,
             build: settings.build,
             root: settings.root,
+            wait: settings.wait,
             store: None,
         }
     }
@@ -250,7 +256,12 @@ impl LayerFs {
 
     /// Name of the LayerFS home, new for each one created. `None` when there is no home.
     pub fn home(&self) -> Option<String> {
-        fs::read_to_string(self.root.join("home-id")).ok()
+        home_in(&self.root)
+    }
+
+    /// The folder of the LayerFS home, for others to find it.
+    pub fn root(&self) -> PathBuf {
+        self.root.canonicalize().unwrap_or(self.root.clone())
     }
 
     /// Create the LayerFS home if there is none, remember the repository at `common`, and return
@@ -552,6 +563,11 @@ fn project(store: &str) -> String {
 
 fn handle(name: &str) -> String {
     format!("host:{name}")
+}
+
+/// Name of the LayerFS home in the folder `root`, if there is one.
+pub fn home_in(root: &Path) -> Option<String> {
+    fs::read_to_string(root.join("home-id")).ok()
 }
 
 /// Wait for, and hold, the exclusive lock of the file at `path`.
