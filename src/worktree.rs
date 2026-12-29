@@ -216,7 +216,16 @@ fn find(layerfs: &LayerFs, repository: Option<&Path>, path: &Path) -> Result<Opt
     }
     // Without a `.git` of its own the folder can be in a repository it does not belong to.
     let named = has_pointer(path).then(|| common(path)).flatten();
-    Ok(search(&Vec::from_iter(named), path)?.map(|(common, _)| common))
+    let found = search(&Vec::from_iter(named), path)?;
+    if found.is_none() && mounts::is_layerfs(path)? {
+        // Nobody may take it for an ordinary folder and delete the files in the mount.
+        return Err(format!(
+            "{} has a LayerFS mount, but no worktree is registered there; if its folder or its \
+             repository was moved, move it back or run `git worktree repair`",
+            path.display()
+        ));
+    }
+    Ok(found.map(|(common, _)| common))
 }
 
 /// The one of `repositories` that has a worktree of this tool at `path`, with its registration.

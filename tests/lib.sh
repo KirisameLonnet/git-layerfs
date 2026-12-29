@@ -41,6 +41,8 @@ trap 'finish || exit 1' EXIT
 ok() { local what=$1; shift; if "$@" >"$work/log" 2>&1; then echo "ok    $what"; else echo "FAIL  $what"; sed 's/^/      /' "$work/log"; failures=$((failures + 1)); fi; }
 no() { local what=$1; shift; if "$@" >"$work/log" 2>&1; then echo "FAIL  $what (it was accepted)"; failures=$((failures + 1)); else echo "ok    $what"; fi; }
 is() { if [ "$2" = "$3" ]; then echo "ok    $1"; else echo "FAIL  $1: want '$3', got '$2'"; failures=$((failures + 1)); fi; }
+# macOS has no `timeout`.
+within() { perl -e 'alarm shift; exec @ARGV or exit 127' "$@"; }
 registered() { git worktree list --porcelain | grep -cxF "worktree $1"; }
 
 kill_daemons() { for pid in $(daemons); do kill -9 "$pid"; done; sleep 0.4; }

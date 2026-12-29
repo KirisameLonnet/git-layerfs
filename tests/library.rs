@@ -474,3 +474,15 @@ fn prune_does_the_work_of_git_when_layerfs_fails() {
     assert!(test.worktrees.prune(&test.repository()).is_err());
     assert!(!test.is_registered(&plain));
 }
+
+/// Deleting the folder as an ordinary one would delete the files in the mount.
+#[test]
+#[ignore = "tests/two-roots.sh runs this, with a mounted worktree whose parent folder was renamed"]
+fn a_mount_that_no_registration_leads_to_is_not_taken_for_an_ordinary_folder() {
+    let of_test = |name| PathBuf::from(std::env::var_os(name).unwrap());
+    let worktrees = Worktrees::new(Settings::new(of_test("TEST_ROOT")));
+    let path = of_test("TEST_MOUNT");
+    assert!(worktrees.has(None, &path).is_err());
+    assert!(worktrees.remove(None, &path, true).is_err());
+    assert!(path.join("f1").exists());
+}

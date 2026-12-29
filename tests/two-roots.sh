@@ -26,9 +26,9 @@ ok "sync leaves it alone" git layerfs sync --all
 ok "the other saves it" other sync --all
 
 for pid in $(daemons); do kill -STOP "$pid"; done
-no "with LayerFS hanging nobody waits to learn whose it is" timeout 20 git layerfs remove --force "$b1"
+no "with LayerFS hanging nobody waits to learn whose it is" within 20 git layerfs remove --force "$b1"
 is "and the answer is the same" "$(grep -c "$work/other data" "$work/log")" 1
-no "nor for ever to remove one's own" timeout 60 git layerfs remove --force "$a1"
+no "nor for ever to remove one's own" within 60 git layerfs remove --force "$a1"
 is "it says why" "$(grep -c 'does not answer' "$work/log")" 1
 for pid in $(daemons); do kill -CONT "$pid"; done
 
@@ -41,6 +41,13 @@ is "registered" "$(registered "$b1")$(registered "$b2")" 11
 ok "the other mounts its own" other mount --all
 is "all are mounted again" "$(mounts)" 4
 is "with the saved files" "$(cat "$b1/new")" mine
+
+mkdir "$work/dir"; ok "one in a folder" git layerfs add -q -b c "$work/dir/c"
+mv "$work/dir" "$work/renamed"
+ok "after that is renamed the library does not call it ordinary" env TEST_ROOT="$work/data" TEST_MOUNT="$work/renamed/c" \
+  cargo test --locked --manifest-path "$here/Cargo.toml" --test library -- --ignored
+is "one test ran" "$(grep -c '^test result: ok. 1 passed' "$work/log")" 1
+mv "$work/renamed" "$work/dir"; ok "back in place it can be removed" git layerfs remove --force "$work/dir/c"
 
 ok "the first removes one" git layerfs remove --force "$a1"
 ok "the other removes one" other remove --force "$b1"
