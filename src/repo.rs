@@ -571,44 +571,42 @@ impl Repo {
         let folder = self.common.join("worktrees");
         let mut found = Vec::new();
         for name in names(&folder)? {
-            let git_dir = folder.join(name);
-            let record = match load::<Record>(&git_dir.join("layerfs.json")) {
-                Ok(record) => record,
+            match self.worktree_in(folder.join(name)) {
+                Ok(worktree) => found.extend(worktree),
                 // One damaged record must not keep the other worktrees from being used.
-                Err(error) => {
-                    log::warn!("warning: skipped a worktree: {error}");
-                    continue;
-                }
-            };
-            let Some(mut record) = record.filter(|record| self.is_ours(&record.common)) else {
-                continue;
-            };
-            let moved = record.common != self.common;
-            record.common.clone_from(&self.common);
-            let worktree = Worktree {
-                git: self.git,
-                git_dir,
-                record,
-            };
-            if moved {
-                worktree.save()?;
+                Err(error) => log::warn!("warning: skipped a worktree: {error}"),
             }
-            found.push(worktree);
         }
         Ok(found)
+    }
+
+    /// The worktree whose registration is `git_dir`, if this tool has recorded it.
+    pub fn worktree_in(&self, git_dir: PathBuf) -> Result<Option<Worktree>> {
+        let record = load::<Record>(&git_dir.join("layerfs.json"))?;
+        let Some(mut record) = record.filter(|record| self.is_ours(&record.common)) else {
+            return Ok(None);
+        };
+        let moved = record.common != self.common;
+        record.common.clone_from(&self.common);
+        let worktree = Worktree {
+            git: self.git,
+            git_dir,
+            record,
+        };
+        if moved {
+            worktree.save()?;
+        }
+        Ok(Some(worktree))
     }
 
     /// The worktree at `path`, which need not exist. An error when its record is damaged.
     pub fn worktree(&self, path: &Path) -> Result<Option<Worktree>> {
         let mut worktrees = self.worktrees()?;
-        let mut find = |path: Option<PathBuf>| {
-            let at = worktrees
-                .iter()
-                .position(|it| Some(&it.record.path) == path.as_ref())?;
+        let mut find = |path: PathBuf| {
+            let at = worktrees.iter().position(|it| it.record.path == path)?;
             Some(worktrees.swap_remove(at))
         };
-        // Resolving the path itself uses the mount, which is slow on macOS if it is dead.
-        let found = find(in_resolved_parent(path)).or_else(|| find(path.canonicalize().ok()));
+        let found = meanings(path).find_map(&mut find);
         if found.is_none() {
             self.check_record(path)?;
         }
@@ -617,7 +615,7 @@ impl Repo {
 
     /// An error when Git has a worktree at `path` whose record cannot be read.
     fn check_record(&self, path: &Path) -> Result<()> {
-        let paths = candidates(path);
+        let paths = meanings(path).collect::<Vec<_>>();
         let folder = self.common.join("worktrees");
         for name in names(&folder)? {
             let git_dir = folder.join(name);
@@ -652,7 +650,7 @@ impl Repo {
 }
 
 /// The folder of the worktree whose Git directory is `git_dir`, as Git has it.
-fn folder_of(git_dir: &Path) -> Option<PathBuf> {
+pub fn folder_of(git_dir: &Path) -> Option<PathBuf> {
     let pointer = fs::read_to_string(git_dir.join("gitdir")).ok()?;
     // Joining keeps an absolute path, and follows a relative one from the Git directory.
     let pointer = git_dir.join(pointer.trim_end());
@@ -679,33 +677,67 @@ fn state_folder(common: &Path, home: Option<&str>) -> PathBuf {
     let own = first.join("homes").join(home);
     match load::<StoreRecord>(&first.join("store.json")) {
         Ok(Some(known)) if known.home != home => own,
-        Ok(None) if own.is_dir() => own,
-        // A damaged one is reported by who needs the Store.
+        // A damaged one is reported to the home that it can belong to.
+        Ok(None) | Err(_) if own.is_dir() => own,
         _ => first,
     }
 }
 
-/// Whether Git has a worktree of this tool at `path` in the repository at `common`, also when its
-/// record is damaged or was not written yet.
+/// The registration, as its Git directory, of the worktree of this tool that is at `path` in the
+/// repository at `common`, also when its record is damaged or was not written yet.
 ///
 /// This does not wait for the lock: another call can have it for long, and nobody should wait to
 /// learn that a worktree is an ordinary one.
-pub fn has_worktree_at(common: &Path, path: &Path) -> Result<bool> {
+pub fn registration_at(common: &Path, path: &Path) -> Result<Option<PathBuf>> {
     let folder = common.join("worktrees");
     for name in names(&folder)? {
         let git_dir = folder.join(name);
-        let record = load::<Record>(&git_dir.join("layerfs.json"));
-        let recorded = match &record {
+        let record = match load::<Record>(&git_dir.join("layerfs.json")) {
             Ok(Some(record)) if !is_of(&record.common, common) => continue,
-            Ok(Some(record)) => Some(record.path.as_path()),
             Ok(None) if !has_our_lock(&git_dir) => continue,
-            Ok(None) | Err(_) => None,
+            Ok(record) => record,
+            Err(_) => None,
         };
-        if recorded == Some(path) || folder_of(&git_dir).as_deref() == Some(path) {
-            return Ok(true);
+        let is_there = record.as_ref().is_some_and(|record| record.path == path)
+            || folder_of(&git_dir).as_deref() == Some(path);
+        if is_there && !is_another(path, &git_dir, record.as_ref()) {
+            return Ok(Some(git_dir));
         }
     }
-    Ok(false)
+    Ok(None)
+}
+
+/// Whether the folder at `path` was deleted and is now a repository, or a worktree with another
+/// Git directory than `git_dir`. Its files have nothing to do with the registration then.
+fn is_another(path: &Path, git_dir: &Path, record: Option<&Record>) -> bool {
+    match mounts::state(path) {
+        // Reading would only wait for the daemon.
+        Ok(State::Dead) | Err(_) => return false,
+        // Its own mount, whatever the user did to `.git`.
+        Ok(State::Live)
+            if record.is_some_and(|record| {
+                record.device.is_some() && mounts::device(path).ok().flatten() == record.device
+            }) =>
+        {
+            return false;
+        }
+        Ok(_) => {}
+    }
+    let pointer = path.join(".git");
+    let Ok(kind) = pointer.symlink_metadata() else {
+        return false;
+    };
+    if !kind.is_file() {
+        return true;
+    }
+    let Ok(text) = fs::read_to_string(&pointer) else {
+        return false;
+    };
+    let named = text
+        .strip_prefix("gitdir:")
+        .and_then(|named| path.join(named.trim()).canonicalize().ok());
+    // It names a folder that is gone when the repository was moved.
+    named.is_some() && named != git_dir.canonicalize().ok()
 }
 
 /// Whether Git's lock on the registration `git_dir` is the one this tool sets.
@@ -724,17 +756,16 @@ pub fn store_at(common: &Path, layerfs: &LayerFs) -> Result<Option<String>> {
     Ok(known.map(|known| known.store))
 }
 
-/// The paths that `path` can mean in a record: with every link resolved, and with only its
-/// parent resolved, for a folder that is missing or a mount that only answers errors.
-pub fn candidates(path: &Path) -> Vec<PathBuf> {
-    let resolved = path.canonicalize().ok();
-    resolved
-        .into_iter()
-        .chain(in_resolved_parent(path))
-        .collect()
+/// The paths that `path` can mean in a record: with only its parent resolved, for a folder that is
+/// missing or a mount that only answers errors, and with every link resolved. That one comes last
+/// because it uses the mount, which is slow on macOS if it is dead.
+pub fn meanings(path: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    let ways: [fn(&Path) -> Option<PathBuf>; 2] =
+        [in_resolved_parent, |path| path.canonicalize().ok()];
+    ways.into_iter().filter_map(move |way| way(path))
 }
 
-pub fn in_resolved_parent(path: &Path) -> Option<PathBuf> {
+fn in_resolved_parent(path: &Path) -> Option<PathBuf> {
     let absolute = std::path::absolute(path).ok()?;
     let name = absolute.file_name()?;
     // The parent is gone too when a folder of several worktrees was moved.

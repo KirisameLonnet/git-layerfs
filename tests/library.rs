@@ -251,6 +251,61 @@ fn a_worktree_is_found_when_the_wrong_repository_is_given() {
     assert!(other.has(None, &path).unwrap());
 }
 
+/// The folder of a worktree that was deleted by hand can be used for something else.
+#[test]
+fn files_of_others_at_the_same_path_are_left_alone() {
+    let test = Fixture::new();
+    let path = test.add("ours");
+    test.reboot(&path);
+    fs::remove_dir(&path).unwrap();
+    let other = test.path("other-repository");
+    let git = |arguments: &[&str]| {
+        let done = Command::new("git").args(arguments).status().unwrap();
+        assert!(done.success(), "{arguments:?}");
+    };
+    let (from, to, at) = (test.repository(), &other, path.to_str().unwrap());
+    git(&["clone", "-q", from.to_str().unwrap(), to.to_str().unwrap()]);
+    let is_left_alone = || {
+        for repository in [Some(&other), None, Some(&from)] {
+            let repository = repository.map(PathBuf::as_path);
+            assert!(!test.worktrees.has(repository, &path).unwrap());
+            assert!(!test.worktrees.remove(repository, &path, true).unwrap());
+        }
+        assert!(path.join("file").exists() && test.record("ours").exists());
+    };
+    git(&["-C", to.to_str().unwrap(), "worktree", "add", "-q", at]);
+    is_left_alone();
+    fs::remove_dir_all(&path).unwrap();
+    git(&["clone", "-q", to.to_str().unwrap(), at]);
+    is_left_alone();
+}
+
+/// "Not ours" would let the caller delete the folder, which can be a mount.
+#[test]
+fn a_moved_worktree_is_not_taken_for_an_ordinary_one() {
+    let test = Fixture::new();
+    fs::create_dir(test.path("before")).unwrap();
+    test.add("before/ours");
+    fs::rename(test.path("before"), test.path("after")).unwrap();
+    let path = test.path("after/ours");
+    test.git(&["worktree", "repair", path.to_str().unwrap()]);
+    assert!(test.worktrees.has(None, &path).unwrap());
+    let refused = test.worktrees.remove(None, &path, true).unwrap_err();
+    assert!(refused.to_string().contains("move it back"), "{refused}");
+    assert!(path.join("file").exists());
+}
+
+#[test]
+fn a_record_that_does_not_say_where_its_data_was_is_kept() {
+    let test = Fixture::new();
+    let path = test.add("ours");
+    test.reboot(&path);
+    test.edit_record("ours", "home", "home-of-the-command".into());
+    test.edit_record("ours", "root", serde_json::Value::Null);
+    assert!(test.worktrees.remove(None, &path, true).is_err());
+    assert!(test.is_registered(&path));
+}
+
 #[test]
 fn programs_with_their_own_data_share_a_repository() {
     let test = Fixture::new();
@@ -282,14 +337,25 @@ fn programs_with_their_own_data_share_a_repository() {
     let repository = test.repository();
     assert!(test.worktrees.has(Some(&repository), &theirs).unwrap());
     let refused = test.worktrees.remove(Some(&repository), &theirs, true);
-    assert!(refused.unwrap_err().to_string().contains("other"));
+    let root = test.path("other").canonicalize().unwrap();
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains(root.to_str().unwrap()), "{refused}");
+    let is_refused = || {
+        let removed = test.worktrees.remove(Some(&repository), &theirs, true);
+        removed.is_err() && test.is_registered(&theirs)
+    };
     fs::remove_dir_all(&theirs).unwrap();
     fs::create_dir(&theirs).unwrap();
-    assert!(
-        test.worktrees
-            .remove(Some(&repository), &theirs, true)
-            .is_err()
-    );
+    assert!(is_refused());
+    // It is not gone when it cannot be read, or its disk is not there.
+    let home = root.join("home-id");
+    let name = fs::read(&home).unwrap();
+    fs::write(&home, [0xff]).unwrap();
+    assert!(is_refused());
+    fs::write(&home, name).unwrap();
+    fs::rename(&root, test.path("moved")).unwrap();
+    assert!(is_refused());
+    fs::rename(test.path("moved"), &root).unwrap();
     let mounts = count("workspace mount");
     test.reboot(&test.path("second"));
     test.worktrees.mount_all().unwrap();
@@ -298,8 +364,8 @@ fn programs_with_their_own_data_share_a_repository() {
     test.worktrees.prune(&repository).unwrap();
     assert!(test.is_registered(&theirs));
 
-    // Without its data only the registration is left.
-    fs::remove_dir_all(test.path("other")).unwrap();
+    // Once another home is in its place only the registration is left.
+    fs::write(&home, "home-of-later").unwrap();
     assert!(
         test.worktrees
             .remove(Some(&repository), &theirs, true)

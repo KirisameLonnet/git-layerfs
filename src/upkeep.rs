@@ -13,7 +13,7 @@ use crate::args;
 use crate::layerfs::{LayerFs, SHORT_WAIT, store_of, unique};
 use crate::mounts::{self, State};
 use crate::repo::{Files, Repo, STAGING, Worktree, copy_index, store_at};
-use crate::worktree::{PLAIN_INDEX, data_elsewhere, git_state, is_sparse, mount_one};
+use crate::worktree::{PLAIN_INDEX, git_state, is_elsewhere, is_sparse, mount_one};
 
 /// Let new worktrees start from the ignored files of a worktree, such as `target/`, and the
 /// files of its HEAD.
@@ -129,7 +129,7 @@ fn sync_all(layerfs: &LayerFs, sync: &args::Sync) -> Result<()> {
             Vec::new()
         });
         for mut worktree in worktrees {
-            if data_elsewhere(layerfs, &worktree).is_some() {
+            if is_elsewhere(layerfs, &worktree) {
                 continue;
             }
             let done = match (is_ready(layerfs, &worktree), &worktree.record.files) {

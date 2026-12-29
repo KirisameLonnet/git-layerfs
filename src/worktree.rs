@@ -14,8 +14,7 @@ use crate::args;
 use crate::layerfs::{LayerFs, SHORT_WAIT, home_in, unique};
 use crate::mounts::{self, State};
 use crate::repo::{
-    Files, LOCK_REASON, Record, Repo, Worktree, candidates, copy_index, has_worktree_at,
-    in_resolved_parent,
+    Files, LOCK_REASON, Record, Repo, Worktree, copy_index, folder_of, meanings, registration_at,
 };
 
 /// Files in a worktree's Git directory that belong to a merge, cherry-pick, revert or rebase
@@ -146,7 +145,7 @@ fn fill(layerfs: &LayerFs, repo: &Repo, worktree: &mut Worktree) -> Result<()> {
 pub fn remove(layerfs: &LayerFs, remove: &args::Remove, arguments: &[String]) -> Result<()> {
     let path = Path::new(&remove.path);
     let common = layerfs.git.common_dir(None)?;
-    if let Some(common) = search(&[common], path)? {
+    if let Some((common, _)) = search(&[common], path)? {
         let repo = Repo::open(layerfs, common)?;
         if let Some(found) = find_in(&repo, path)? {
             return remove_from(layerfs, &repo, found, remove.force);
@@ -185,15 +184,24 @@ enum Found {
     Unrecorded(PathBuf),
 }
 
+/// The registration at `path` in `repo`. An error when it cannot be removed under that path.
 fn find_in(repo: &Repo, path: &Path) -> Result<Option<Found>> {
-    if let Some(worktree) = repo.worktree(path)? {
-        return Ok(Some(Found::Recorded(worktree.into())));
+    let Some(git_dir) = search(std::slice::from_ref(&repo.common), path)?.map(|found| found.1)
+    else {
+        return Ok(None);
+    };
+    let Some(worktree) = repo.worktree_in(git_dir.clone())? else {
+        return Ok(folder_of(&git_dir).map(Found::Unrecorded));
+    };
+    let recorded = &worktree.record.path;
+    if !meanings(path).any(|path| path == *recorded) {
+        return Err(format!(
+            "{} was moved from {}; move it back first",
+            path.display(),
+            recorded.display()
+        ));
     }
-    let paths = candidates(path);
-    let mut unrecorded = repo.unrecorded()?.into_iter();
-    Ok(unrecorded
-        .find(|path| paths.contains(path))
-        .map(Found::Unrecorded))
+    Ok(Some(Found::Recorded(worktree.into())))
 }
 
 /// The Git directory of the repository that has a worktree of this tool at `path`. It looks in
@@ -203,26 +211,20 @@ fn find(layerfs: &LayerFs, repository: Option<&Path>, path: &Path) -> Result<Opt
     let common = |folder: &Path| layerfs.git.common_dir(Some(folder)).ok();
     let mut repositories = repository.and_then(common).into_iter().collect::<Vec<_>>();
     repositories.extend(layerfs.repositories()?);
-    if let Some(found) = search(&repositories, path)? {
-        return Ok(Some(found));
+    if let Some((common, _)) = search(&repositories, path)? {
+        return Ok(Some(common));
     }
     // Without a `.git` of its own the folder can be in a repository it does not belong to.
     let named = has_pointer(path).then(|| common(path)).flatten();
-    search(&Vec::from_iter(named), path)
+    Ok(search(&Vec::from_iter(named), path)?.map(|(common, _)| common))
 }
 
-/// The one of `repositories` that has a worktree of this tool at `path`.
-fn search(repositories: &[PathBuf], path: &Path) -> Result<Option<PathBuf>> {
-    // Resolving the path itself uses the mount, which is slow on macOS if it is dead.
-    let ways: [&dyn Fn() -> Option<PathBuf>; 2] =
-        [&|| in_resolved_parent(path), &|| path.canonicalize().ok()];
-    for way in ways {
-        let Some(path) = way() else {
-            continue;
-        };
+/// The one of `repositories` that has a worktree of this tool at `path`, with its registration.
+fn search(repositories: &[PathBuf], path: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
+    for path in meanings(path) {
         for common in repositories {
-            if has_worktree_at(common, &path)? {
-                return Ok(Some(common.clone()));
+            if let Some(git_dir) = registration_at(common, &path)? {
+                return Ok(Some((common.clone(), git_dir)));
             }
         }
     }
@@ -290,9 +292,12 @@ fn discard(layerfs: &LayerFs, repo: &Repo, worktree: &Worktree, force: bool) -> 
     let shown = path.display();
     let state = mounts::state(path)?;
     if layerfs.home().as_deref() != Some(&worktree.record.home) {
-        // A program cannot tell whether the data is gone when the record does not say where it was.
-        let is_gone = data_elsewhere(layerfs, worktree).is_none()
-            && (layerfs.git.attended || worktree.record.root.is_some());
+        let is_gone = match data_of(layerfs, worktree) {
+            Data::Gone => true,
+            // It can be on a disk that is not there now. A person can know better.
+            Data::Missing(_) => layerfs.git.attended,
+            Data::Here | Data::Elsewhere(_) => false,
+        };
         if state != State::Unmounted || !force || !is_gone {
             return Err(wrong_home(layerfs, worktree));
         }
@@ -377,34 +382,64 @@ fn moved(worktree: &Worktree) -> Result<Option<String>> {
     Ok(Some(path.display().to_string()))
 }
 
-/// The folder of the LayerFS home that has the files of `worktree`, when that is not the one in
-/// use but one of another program or setting. Only with that home can anything be done to them.
-pub fn data_elsewhere(layerfs: &LayerFs, worktree: &Worktree) -> Option<PathBuf> {
+/// Where the LayerFS files of a worktree are.
+enum Data {
+    /// In the home in use.
+    Here,
+    /// In the home of another program or setting, in this folder.
+    Elsewhere(PathBuf),
+    /// Not in this folder, where they were at the last mount. Version 0.1 did not record it.
+    Missing(Option<PathBuf>),
+    /// Nowhere: another home has taken the place of theirs.
+    Gone,
+}
+
+fn data_of(layerfs: &LayerFs, worktree: &Worktree) -> Data {
     let Record { home, root, .. } = &worktree.record;
     if layerfs.home().as_ref() == Some(home) {
-        return None;
+        return Data::Here;
     }
-    root.clone()
-        .filter(|root| home_in(root).as_ref() == Some(home))
+    let Some(root) = root else {
+        return Data::Missing(None);
+    };
+    match home_in(root) {
+        Ok(Some(there)) if there != *home => Data::Gone,
+        Ok(None) if *root == layerfs.root() => Data::Gone,
+        Ok(None) => Data::Missing(Some(root.clone())),
+        // One that cannot be read is there.
+        Ok(Some(_)) | Err(_) => Data::Elsewhere(root.clone()),
+    }
+}
+
+/// Whether the files of `worktree` are a matter of another program or setting.
+pub fn is_elsewhere(layerfs: &LayerFs, worktree: &Worktree) -> bool {
+    matches!(
+        data_of(layerfs, worktree),
+        Data::Elsewhere(_) | Data::Missing(Some(_))
+    )
 }
 
 fn wrong_home(layerfs: &LayerFs, worktree: &Worktree) -> String {
-    if let Some(root) = data_elsewhere(layerfs, worktree) {
-        return format!(
-            "the LayerFS data of {} is in {}, which another program or setting uses{}",
-            worktree.record.path.display(),
+    let shown = worktree.record.path.display();
+    match data_of(layerfs, worktree) {
+        Data::Elsewhere(root) => format!(
+            "the LayerFS data of {shown} is in {}, which another program or setting uses{}",
             root.display(),
             layerfs.hint("; set `layerfs.root` to that folder to work with it")
-        );
+        ),
+        Data::Missing(Some(root)) => format!(
+            "the LayerFS data of {shown} was in {}, where it is not now; if it is gone, delete the \
+             worktree with `git layerfs remove --force`",
+            root.display()
+        ),
+        Data::Here | Data::Missing(None) | Data::Gone => format!(
+            "the LayerFS data of {shown} is not here{}",
+            layerfs.hint(
+                " in the folder of `layerfs.root`; set that back, or use `remove --force` if the \
+                 data is gone"
+            )
+        ),
     }
-    format!(
-        "the LayerFS data of {} is not here{}",
-        worktree.record.path.display(),
-        layerfs.hint(
-            " in the folder of `layerfs.root`; set that back, or use `remove --force` if the data \
-             is gone"
-        )
-    )
 }
 
 /// Delete a registration that has only the `.git` file Git wrote.
@@ -454,7 +489,7 @@ pub fn prune(layerfs: &LayerFs, repository: Option<&Path>, prune: &args::Prune) 
         let path = &worktree.record.path;
         let gone =
             matches!(path.symlink_metadata(), Err(error) if error.kind() == ErrorKind::NotFound);
-        if data_elsewhere(layerfs, &worktree).is_some() {
+        if is_elsewhere(layerfs, &worktree) {
             if gone {
                 log::warn!(
                     "kept {}: {}",
@@ -574,7 +609,7 @@ pub fn mount_all(layerfs: &LayerFs) -> Result<()> {
         };
         // The lock is free between two mounts, so that other commands need not wait for all.
         for listed in worktrees {
-            if data_elsewhere(layerfs, &listed).is_some() {
+            if is_elsewhere(layerfs, &listed) {
                 continue;
             }
             let path = listed.record.path;

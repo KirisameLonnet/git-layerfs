@@ -146,7 +146,9 @@ impl Worktrees {
     /// those of another program that uses this library, or of the command.
     ///
     /// `repository` is a folder of its repository, if that is known. Every repository that this
-    /// data has worktrees of is asked too. This waits for no other call.
+    /// data has worktrees of is asked too, and the one that the folder's `.git` names. So without
+    /// `repository` this may not know an unmounted worktree of another program, whose folder is
+    /// empty. This waits for no other call.
     ///
     /// # Errors
     /// When that cannot be told. Then do not delete the folder: its files may only be in LayerFS.

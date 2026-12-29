@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::git::Git;
 use crate::process::{self, Failure};
+use crate::repo::meanings;
 use crate::{Result, Settings};
 
 /// The most worktrees one repository's daemon holds. LayerFS allows no more, and its own
@@ -256,12 +257,13 @@ impl LayerFs {
 
     /// Name of the LayerFS home, new for each one created. `None` when there is no home.
     pub fn home(&self) -> Option<String> {
-        home_in(&self.root)
+        home_in(&self.root).ok().flatten()
     }
 
     /// The folder of the LayerFS home, for others to find it.
     pub fn root(&self) -> PathBuf {
-        self.root.canonicalize().unwrap_or(self.root.clone())
+        let resolved = meanings(&self.root).last();
+        resolved.unwrap_or_else(|| self.root.clone())
     }
 
     /// Create the LayerFS home if there is none, remember the repository at `common`, and return
@@ -565,9 +567,12 @@ fn handle(name: &str) -> String {
     format!("host:{name}")
 }
 
-/// Name of the LayerFS home in the folder `root`, if there is one.
-pub fn home_in(root: &Path) -> Option<String> {
-    fs::read_to_string(root.join("home-id")).ok()
+/// Name of the LayerFS home in the folder `root`, if there is one. An error when that is unknown.
+pub fn home_in(root: &Path) -> std::io::Result<Option<String>> {
+    match fs::read_to_string(root.join("home-id")) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        read => read.map(Some),
+    }
 }
 
 /// Wait for, and hold, the exclusive lock of the file at `path`.
