@@ -96,10 +96,10 @@ impl Fixture {
     }
 
     fn is_registered(&self, path: &Path) -> bool {
-        let line = format!(
-            "worktree {}",
-            path.canonicalize().as_deref().unwrap_or(path).display()
-        );
+        // Git resolves links in it, and the folder itself can be gone.
+        let parent = path.parent().unwrap().canonicalize().unwrap();
+        let resolved = parent.join(path.file_name().unwrap());
+        let line = format!("worktree {}", resolved.display());
         let listed = self.git(&["worktree", "list", "--porcelain"]);
         listed.lines().any(|listed| listed == line)
     }
@@ -275,8 +275,21 @@ fn files_of_others_at_the_same_path_are_left_alone() {
     };
     git(&["-C", to.to_str().unwrap(), "worktree", "add", "-q", at]);
     is_left_alone();
+    // Nor does it matter whether its repository is there.
+    let pointer = fs::read(path.join(".git")).unwrap();
+    fs::rename(&other, test.path("away")).unwrap();
+    is_left_alone();
+    fs::rename(test.path("away"), &other).unwrap();
+    test.edit_record("ours", "files", "adding".into());
+    test.worktrees.prune(&from).unwrap();
+    assert_eq!(fs::read(path.join(".git")).unwrap(), pointer);
+    test.edit_record("ours", "files", "kept".into());
+
     fs::remove_dir_all(&path).unwrap();
     git(&["clone", "-q", to.to_str().unwrap(), at]);
+    is_left_alone();
+    test.worktrees.mount_all().unwrap();
+    test.worktrees.maintain().unwrap();
     is_left_alone();
 }
 
@@ -293,6 +306,35 @@ fn a_moved_worktree_is_not_taken_for_an_ordinary_one() {
     let refused = test.worktrees.remove(None, &path, true).unwrap_err();
     assert!(refused.to_string().contains("move it back"), "{refused}");
     assert!(path.join("file").exists());
+}
+
+/// Git says which of two worktrees is at a path that both had.
+#[test]
+fn a_worktree_at_the_old_place_of_another_is_the_one_removed() {
+    let test = Fixture::new();
+    let (before, after) = (test.path("before"), test.path("after"));
+    fs::create_dir(&before).unwrap();
+    test.add("before/first");
+    fs::rename(&before, &after).unwrap();
+    let moved = after.join("first");
+    test.git(&["worktree", "repair", moved.to_str().unwrap()]);
+    fs::create_dir(&before).unwrap();
+    let path = before.join("first");
+    test.worktrees
+        .add(&test.repository(), &path, &["-b", "second", "main"])
+        .unwrap();
+    for folder in [&moved, &path] {
+        fs::remove_dir_all(folder).unwrap();
+        fs::create_dir(folder).unwrap();
+    }
+    let first = fs::read(test.record("first")).unwrap();
+    let first: serde_json::Value = serde_json::from_slice(&first).unwrap();
+
+    assert!(test.worktrees.remove(None, &path, true).unwrap());
+    assert!(!test.is_registered(&path) && test.is_registered(&moved));
+    let branch = first["branch"].as_str().unwrap();
+    let removed = |line: &str| line.starts_with("branch remove") && line.contains(branch);
+    assert!(!test.calls().lines().any(removed), "{}", test.calls());
 }
 
 #[test]

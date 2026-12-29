@@ -290,9 +290,13 @@ fn discard(layerfs: &LayerFs, repo: &Repo, worktree: &Worktree, force: bool) -> 
         ..
     } = &worktree.record;
     let shown = path.display();
+    let data = data_of(layerfs, worktree);
+    if let Data::Elsewhere(_) = data {
+        return Err(wrong_home(layerfs, worktree));
+    }
     let state = mounts::state(path)?;
     if layerfs.home().as_deref() != Some(&worktree.record.home) {
-        let is_gone = match data_of(layerfs, worktree) {
+        let is_gone = match data {
             Data::Gone => true,
             // It can be on a disk that is not there now. A person can know better.
             Data::Missing(_) => layerfs.git.attended,
@@ -485,8 +489,15 @@ pub fn prune(layerfs: &LayerFs, repository: Option<&Path>, prune: &args::Prune) 
             kept += 1;
         }
     };
-    for worktree in repo.worktrees()? {
+    for worktree in repo.recorded()? {
         let path = &worktree.record.path;
+        if worktree.is_replaced() {
+            log::warn!(
+                "kept the registration of {}: something else is there now; move that away first",
+                path.display()
+            );
+            continue;
+        }
         let gone =
             matches!(path.symlink_metadata(), Err(error) if error.kind() == ErrorKind::NotFound);
         if is_elsewhere(layerfs, &worktree) {
@@ -599,7 +610,7 @@ pub fn mount_all(layerfs: &LayerFs) -> Result<()> {
             );
             continue;
         }
-        let worktrees = Repo::open(layerfs, common.clone()).and_then(|repo| repo.worktrees());
+        let worktrees = Repo::open(layerfs, common.clone()).and_then(|repo| repo.recorded());
         let worktrees = match worktrees {
             Ok(worktrees) => worktrees,
             Err(error) => {
@@ -610,6 +621,13 @@ pub fn mount_all(layerfs: &LayerFs) -> Result<()> {
         // The lock is free between two mounts, so that other commands need not wait for all.
         for listed in worktrees {
             if is_elsewhere(layerfs, &listed) {
+                continue;
+            }
+            if listed.is_replaced() {
+                log::warn!(
+                    "{} is something else now, so its worktree is not mounted",
+                    listed.record.path.display()
+                );
                 continue;
             }
             let path = listed.record.path;

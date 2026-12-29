@@ -128,6 +128,11 @@ impl Worktree {
         self.save()
     }
 
+    /// Whether its folder was deleted and is something else by now; see [`is_another`].
+    pub fn is_replaced(&self) -> bool {
+        is_another(&self.record.path, &self.git_dir)
+    }
+
     pub fn pointer(&self) -> PathBuf {
         self.record.path.join(".git")
     }
@@ -535,7 +540,7 @@ impl Repo {
             .into_iter()
             .collect::<Vec<_>>();
         used.extend(
-            self.worktrees()?
+            self.recorded()?
                 .into_iter()
                 .map(|worktree| worktree.record.branch),
         );
@@ -566,8 +571,16 @@ impl Repo {
         common.join("layerfs/saved").join(name)
     }
 
-    /// Every worktree of this tool that is registered in the repository.
+    /// Every worktree of this tool that is registered in the repository, except those whose folder
+    /// is something else by now.
     pub fn worktrees(&self) -> Result<Vec<Worktree>> {
+        let mut worktrees = self.recorded()?;
+        worktrees.retain(|worktree| !worktree.is_replaced());
+        Ok(worktrees)
+    }
+
+    /// Every worktree of this tool that is registered in the repository.
+    pub fn recorded(&self) -> Result<Vec<Worktree>> {
         let folder = self.common.join("worktrees");
         let mut found = Vec::new();
         for name in names(&folder)? {
@@ -690,6 +703,7 @@ fn state_folder(common: &Path, home: Option<&str>) -> PathBuf {
 /// learn that a worktree is an ordinary one.
 pub fn registration_at(common: &Path, path: &Path) -> Result<Option<PathBuf>> {
     let folder = common.join("worktrees");
+    let mut recorded = None;
     for name in names(&folder)? {
         let git_dir = folder.join(name);
         let record = match load::<Record>(&git_dir.join("layerfs.json")) {
@@ -698,46 +712,42 @@ pub fn registration_at(common: &Path, path: &Path) -> Result<Option<PathBuf>> {
             Ok(record) => record,
             Err(_) => None,
         };
-        let is_there = record.as_ref().is_some_and(|record| record.path == path)
-            || folder_of(&git_dir).as_deref() == Some(path);
-        if is_there && !is_another(path, &git_dir, record.as_ref()) {
+        // Git knows it when a worktree was moved, and then another can be at the recorded place.
+        let registered = folder_of(&git_dir);
+        let is_here = registered.as_deref() == Some(path);
+        let was_here = || {
+            let leads_away = |folder: PathBuf| folder.canonicalize().is_ok_and(|it| it != path);
+            record.is_some_and(|record| record.path == path) && !registered.is_some_and(leads_away)
+        };
+        if is_here && !is_another(path, &git_dir) {
             return Ok(Some(git_dir));
         }
+        if !is_here && was_here() && !is_another(path, &git_dir) {
+            recorded = Some(git_dir);
+        }
     }
-    Ok(None)
+    Ok(recorded)
 }
 
 /// Whether the folder at `path` was deleted and is now a repository, or a worktree with another
 /// Git directory than `git_dir`. Its files have nothing to do with the registration then.
-fn is_another(path: &Path, git_dir: &Path, record: Option<&Record>) -> bool {
-    match mounts::state(path) {
-        // Reading would only wait for the daemon.
-        Ok(State::Dead) | Err(_) => return false,
-        // Its own mount, whatever the user did to `.git`.
-        Ok(State::Live)
-            if record.is_some_and(|record| {
-                record.device.is_some() && mounts::device(path).ok().flatten() == record.device
-            }) =>
-        {
-            return false;
-        }
-        Ok(_) => {}
+fn is_another(path: &Path, git_dir: &Path) -> bool {
+    // Files in LayerFS are never those of someone else, whatever the user did to `.git`. Nothing
+    // here may use the mount, which can hang.
+    if mounts::is_layerfs(path).unwrap_or(true) {
+        return false;
     }
     let pointer = path.join(".git");
-    let Ok(kind) = pointer.symlink_metadata() else {
+    if pointer.symlink_metadata().is_err() {
         return false;
-    };
-    if !kind.is_file() {
-        return true;
     }
-    let Ok(text) = fs::read_to_string(&pointer) else {
-        return false;
-    };
+    // The empty folder below a mount has no `.git`, or the one Git wrote for `add`. What names
+    // nothing that is there belongs to a repository that was moved, or is on another disk.
+    let text = fs::read_to_string(&pointer).unwrap_or_default();
     let named = text
         .strip_prefix("gitdir:")
         .and_then(|named| path.join(named.trim()).canonicalize().ok());
-    // It names a folder that is gone when the repository was moved.
-    named.is_some() && named != git_dir.canonicalize().ok()
+    named.is_none() || named != git_dir.canonicalize().ok()
 }
 
 /// Whether Git's lock on the registration `git_dir` is the one this tool sets.

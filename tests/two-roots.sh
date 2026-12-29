@@ -25,6 +25,13 @@ is "it is still mounted" "$(cat "$b1/new")" mine
 ok "sync leaves it alone" git layerfs sync --all
 ok "the other saves it" other sync --all
 
+for pid in $(daemons); do kill -STOP "$pid"; done
+no "with LayerFS hanging nobody waits to learn whose it is" timeout 20 git layerfs remove --force "$b1"
+is "and the answer is the same" "$(grep -c "$work/other data" "$work/log")" 1
+no "nor for ever to remove one's own" timeout 30 git layerfs remove --force "$a1"
+is "it says why" "$(grep -c 'does not answer' "$work/log")" 1
+for pid in $(daemons); do kill -CONT "$pid"; done
+
 reboot
 no "after a reboot it is not removed either" git layerfs remove --force "$b1"
 ok "the first mounts its own" git layerfs mount --all
