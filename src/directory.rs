@@ -769,14 +769,21 @@ pub(crate) fn apply(
             .tempdir_in(&group.folder)
             .map_err(|error| error.to_string())?;
         let base_root = base_export.path().join("tree");
-        layerfs.export_at(&ws.store, &ws.base_commit, None, &base_root)?;
+        let mut lineage = vec![ws.branch.as_str()];
+        lineage.extend(ws.pinned.iter().rev().map(String::as_str));
+        layerfs.export_at(&ws.store, &lineage, &ws.base_commit, None, &base_root)?;
 
         let mut conflicts = BTreeSet::new();
         for (rel, _) in &touched {
             let src_entry = entry_state(&ws.source.join(rel))?;
             let base_entry = entry_state(&base_root.join(rel))?;
             let ws_entry = entry_state(&ws.path.join(rel))?;
+            // A directory that gives way to a file takes with it what `source` gained in it.
+            let loses_files = src_entry == EntryState::Directory
+                && ws_entry != EntryState::Directory
+                && has_changes_since(&ws.source.join(rel), &base_root.join(rel))?;
             if (src_entry != base_entry && src_entry != ws_entry)
+                || loses_files
                 || has_parent_file_collision(&ws.source, Path::new(rel))
             {
                 conflicts.insert(rel.clone());
@@ -796,7 +803,8 @@ pub(crate) fn apply(
     for (rel, change) in &touched {
         if change == "removed" {
             let dst = ws.source.join(rel);
-            if remove_entry(&dst)? {
+            // Below a file or symbolic link, there is nothing of `source` to remove.
+            if !has_parent_file_collision(&ws.source, Path::new(rel)) && remove_entry(&dst)? {
                 deleted += 1;
                 prune_empty_parents(&ws.source, dst.parent());
             }
@@ -806,6 +814,7 @@ pub(crate) fn apply(
         if change != "removed" {
             let src = ws.path.join(rel);
             let dst = ws.source.join(rel);
+            clear_parent_file_collision(&ws.source, Path::new(rel))?;
             copy_entry_atomic(&src, &dst)?;
             written += 1;
         }
@@ -862,6 +871,41 @@ fn has_parent_file_collision(source_root: &Path, rel: &Path) -> bool {
         }
     }
     false
+}
+
+/// Remove the file or symbolic link among the parents of `rel`, so that what is written there
+/// stays inside `source_root`.
+fn clear_parent_file_collision(source_root: &Path, rel: &Path) -> Result<()> {
+    let mut cur = source_root.to_path_buf();
+    for comp in rel.parent().into_iter().flat_map(Path::components) {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => return remove_entry(&cur).map(|_| ()),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(format!("{}: {error}", cur.display())),
+        }
+    }
+    Ok(())
+}
+
+/// Whether the directory `current` holds an entry that `base` lacks or has in another state.
+fn has_changes_since(current: &Path, base: &Path) -> Result<bool> {
+    let entries =
+        fs::read_dir(current).map_err(|error| format!("{}: {error}", current.display()))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|error| format!("{}: {error}", current.display()))?
+            .path();
+        let before = base.join(entry.file_name().unwrap_or_default());
+        let state = entry_state(&entry)?;
+        if state != entry_state(&before)?
+            || (state == EntryState::Directory && has_changes_since(&entry, &before)?)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn copy_entry_atomic(src: &Path, dst: &Path) -> Result<()> {

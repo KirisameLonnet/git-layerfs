@@ -244,3 +244,58 @@ fn real_layerfs_non_git_directory_workspaces_and_conflict_checked_apply() {
     assert!(worktrees.remove(None, &d1, true).unwrap());
     assert!(worktrees.remove(None, &d2, true).unwrap());
 }
+
+#[test]
+fn directory_workspaces_apply_repeatedly_and_never_lose_or_leave_the_source() {
+    let Some(program) = real_layerfs() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("plain-project");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(src.join("report")).unwrap();
+    fs::create_dir_all(outside.join("sub")).unwrap();
+    fs::write(outside.join("sub/kept"), "kept\n").unwrap();
+    fs::write(src.join("report/old.md"), "old\n").unwrap();
+    std::os::unix::fs::symlink(&outside, src.join("link")).unwrap();
+    let mut settings = Settings::new(tmp.path().join("lfs-dir-data"));
+    settings.program = program;
+    let worktrees = Worktrees::new(settings);
+
+    // The base of a second apply is a commit of the workspace's own branch.
+    let first = tmp.path().join("first");
+    worktrees.add_directory(&src, &first).unwrap();
+    for name in ["one", "two"] {
+        fs::write(first.join(name), name).unwrap();
+        let applied = worktrees.apply_directory(&first, false).unwrap();
+        assert_eq!((applied.written, applied.deleted), (1, 0));
+        assert!(applied.conflicts.is_empty());
+    }
+
+    // So is the base of a workspace added after `src` changed.
+    let second = tmp.path().join("second");
+    worktrees.add_directory(&src, &second).unwrap();
+    fs::remove_dir_all(second.join("report")).unwrap();
+    fs::write(second.join("report"), "a file now\n").unwrap();
+    fs::write(src.join("report/new.md"), "new\n").unwrap();
+    let conflict = worktrees.apply_directory(&second, false).unwrap();
+    assert_eq!(conflict.conflicts, vec!["report".to_owned()]);
+    assert!(src.join("report/new.md").is_file());
+    fs::remove_file(src.join("report/new.md")).unwrap();
+    let applied = worktrees.apply_directory(&second, false).unwrap();
+    assert!(applied.conflicts.is_empty());
+    assert!(src.join("report").is_file());
+
+    // A forced apply replaces a symbolic link in `src` instead of writing through it.
+    fs::remove_file(second.join("link")).unwrap();
+    fs::create_dir_all(second.join("link/sub")).unwrap();
+    fs::write(second.join("link/sub/escaped"), "x\n").unwrap();
+    worktrees.apply_directory(&second, true).unwrap();
+    assert!(src.join("link/sub/escaped").is_file());
+    assert!(!src.join("link").is_symlink());
+    assert!(!outside.join("sub/escaped").exists());
+    assert!(outside.join("sub/kept").is_file());
+
+    assert!(worktrees.remove(None, &first, true).unwrap());
+    assert!(worktrees.remove(None, &second, true).unwrap());
+}

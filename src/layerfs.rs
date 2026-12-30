@@ -562,22 +562,44 @@ impl LayerFs {
         }
     }
 
-    /// Export `store`'s tree (or a single `rel_path` beginning with `/`) at `commit` to `dest`.
+    /// Export `store`'s tree (or a single `rel_path` beginning with `/`) at `commit` in the history
+    /// of `branches` to `dest`.
     pub fn export_at(
         &self,
         store: &str,
+        branches: &[&str],
         commit: &str,
         rel_path: Option<&str>,
         dest: &Path,
     ) -> Result<()> {
         let dest = dest.to_str().ok_or("the export destination is not UTF-8")?;
         let project = project(store);
-        let mut arguments = vec!["project", "export", &project, dest, "--at", commit];
-        if let Some(path) = rel_path {
-            arguments.extend(["--path", path]);
+        let mut candidates: Vec<&str> = Vec::with_capacity(branches.len() + 1);
+        for &b in branches {
+            if !b.is_empty() && !candidates.contains(&b) {
+                candidates.push(b);
+            }
         }
-        self.call(&arguments)?;
-        Ok(())
+        if !candidates.contains(&"main") {
+            candidates.push("main");
+        }
+        let mut last_err: Option<Refusal> = None;
+        for branch in candidates {
+            let mut arguments = vec![
+                "project", "export", &project, dest, "--branch", branch, "--at", commit,
+            ];
+            if let Some(path) = rel_path {
+                arguments.extend(["--path", path]);
+            }
+            match self.call(&arguments) {
+                Ok(_) => return Ok(()),
+                Err(refusal) if refusal.kind == "NotFound" => last_err = Some(refusal),
+                Err(refusal) => return Err(refusal.into()),
+            }
+        }
+        Err(last_err
+            .map(String::from)
+            .unwrap_or_else(|| format!("commit {commit} not found in {project}")))
     }
 
     /// Logical `(size_bytes, file_count)` of `branch` in `store`.
