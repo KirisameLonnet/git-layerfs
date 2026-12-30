@@ -78,6 +78,7 @@ pub fn add(layerfs: &LayerFs, repository: Option<&Path>, add: &args::Add) -> Res
             device: None,
             files: Files::Adding,
             stamp: None,
+            pinned: Vec::new(),
         },
     };
     if let Err(cause) = fill(layerfs, &repo, &mut worktree) {
@@ -126,12 +127,15 @@ fn fill(layerfs: &LayerFs, repo: &Repo, worktree: &mut Worktree) -> Result<()> {
         copy_index(&repo.base_index(base), &worktree.git_dir.join("index"))?;
     }
     check_out(worktree, &tree)?;
+    let inherited_warm = base.as_ref().is_some_and(|base| base.warm);
+    if inherited_warm && base.as_ref().is_some_and(|base| base.tree != tree) {
+        forget_cargo_workspace_fingerprints(&worktree.record.path);
+    }
     save_files(layerfs, worktree)?;
 
     // A sparse checkout leaves files out, so other worktrees cannot start from it.
     // Never replace a warm base with a cold checkout.
     let sparse = is_sparse(worktree);
-    let inherited_warm = base.as_ref().is_some_and(|base| base.warm);
     if !sparse && base.as_ref().is_none_or(|base| base.tree != tree) {
         let existing_warm = base.is_none() && repo.has_warm_base()?;
         if !existing_warm {
@@ -291,7 +295,12 @@ fn check_clean(layerfs: &LayerFs, worktree: &Worktree) -> Result<()> {
 
 /// Unmount `worktree` and delete it everywhere. When its files cannot be unmounted, nothing is
 /// deleted.
-fn discard(layerfs: &LayerFs, repo: &Repo, worktree: &Worktree, force: bool) -> Result<()> {
+pub(crate) fn discard(
+    layerfs: &LayerFs,
+    repo: &Repo,
+    worktree: &Worktree,
+    force: bool,
+) -> Result<()> {
     let Record {
         store,
         branch,
@@ -357,6 +366,9 @@ fn discard(layerfs: &LayerFs, repo: &Repo, worktree: &Worktree, force: bool) -> 
     }
     if layerfs.home().as_deref() == Some(&worktree.record.home) {
         repo.drop_branch(layerfs, store, branch)?;
+        for pinned in &worktree.record.pinned {
+            repo.drop_branch(layerfs, store, pinned)?;
+        }
     }
     repo.unregister(path)
 }
@@ -1066,7 +1078,7 @@ fn save_detached(layerfs: &LayerFs, worktree: &mut Worktree) -> Result<()> {
 }
 
 /// Mount the worktree's Branch at its folder.
-fn mount_files(layerfs: &LayerFs, worktree: &mut Worktree) -> Result<()> {
+pub(crate) fn mount_files(layerfs: &LayerFs, worktree: &mut Worktree) -> Result<()> {
     let Record {
         common,
         store,
@@ -1082,13 +1094,13 @@ fn mount_files(layerfs: &LayerFs, worktree: &mut Worktree) -> Result<()> {
 
 /// Commit the files to the worktree's LayerFS Branch, with the index that matches them. The
 /// folder must have no `.git`; see [`Files`].
-fn save_files(layerfs: &LayerFs, worktree: &Worktree) -> Result<()> {
+pub(crate) fn save_files(layerfs: &LayerFs, worktree: &Worktree) -> Result<()> {
     layerfs.commit(&worktree.record.branch, "git-layerfs")?;
     worktree.keep_index(&worktree.saved_index())
 }
 
 /// Make the files and the index those of `tree`, writing only files that differ from the index.
-fn check_out(worktree: &Worktree, tree: &str) -> Result<()> {
+pub(crate) fn check_out(worktree: &Worktree, tree: &str) -> Result<()> {
     let command = ["read-tree", "-u", "--reset", tree];
     worktree
         .on_files()
@@ -1096,14 +1108,14 @@ fn check_out(worktree: &Worktree, tree: &str) -> Result<()> {
 }
 
 /// Write the `.git` file that makes the folder a worktree.
-fn write_pointer(worktree: &Worktree) -> Result<()> {
+pub(crate) fn write_pointer(worktree: &Worktree) -> Result<()> {
     let path = worktree.pointer();
     let text = format!("gitdir: {}\n", worktree.git_dir.display());
     fs::write(&path, text).map_err(|error| format!("{}: {error}", path.display()))?;
     worktree.stamp_pointer()
 }
 
-fn remove_pointer(worktree: &Worktree) -> Result<()> {
+pub(crate) fn remove_pointer(worktree: &Worktree) -> Result<()> {
     let path = worktree.pointer();
     match fs::remove_file(&path) {
         Err(error) if error.kind() != ErrorKind::NotFound => {
@@ -1134,8 +1146,133 @@ fn has_pointer(path: &Path) -> bool {
     path.join(".git").symlink_metadata().is_ok()
 }
 
-fn local_branches(repo: &Repo) -> Result<HashSet<String>> {
+pub(crate) fn local_branches(repo: &Repo) -> Result<HashSet<String>> {
     let arguments = ["for-each-ref", "--format=%(refname)", "refs/heads"];
     let text = repo.on_common().output(&arguments)?;
     Ok(text.lines().map(str::to_owned).collect())
+}
+
+/// Find `(common_git_dir, git_dir)` for a `git-layerfs` worktree matching or containing `path`
+/// without waiting on repository locks.
+pub(crate) fn find_containing(
+    layerfs: &LayerFs,
+    path: &Path,
+    allow_subpath: bool,
+) -> Result<Option<(PathBuf, PathBuf)>> {
+    let candidates = meanings(path).collect::<Vec<_>>();
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let mut repositories = layerfs.repositories()?;
+    if let Ok(common) = layerfs.git.common_dir(Some(path))
+        && !repositories.contains(&common)
+    {
+        repositories.push(common);
+    }
+    for common in repositories {
+        let folder = common.join("worktrees");
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let git_dir = entry.path();
+            if !git_dir.join("layerfs.json").is_file() {
+                continue;
+            }
+            let Some(registered) = folder_of(&git_dir) else {
+                continue;
+            };
+            let hit = candidates.iter().any(|candidate| {
+                if allow_subpath {
+                    candidate.starts_with(&registered)
+                } else {
+                    candidate == &registered
+                }
+            });
+            if hit {
+                return Ok(Some((common, git_dir)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Remove workspace-crate Cargo fingerprints inherited from another branch's warm `target/` so
+/// Cargo recompiles local crates against the checked-out sources while keeping dependency artifacts.
+fn forget_cargo_workspace_fingerprints(worktree_root: &Path) {
+    let fingerprints = worktree_root.join("target/debug/.fingerprint");
+    if !fingerprints.is_dir() {
+        return;
+    }
+    let mut crates = HashSet::new();
+    collect_cargo_package_names(worktree_root, 0, &mut crates);
+    if crates.is_empty() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&fingerprints) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        let Some((prefix, hash)) = name.rsplit_once('-') else {
+            continue;
+        };
+        if hash.len() == 16
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            && (crates.contains(prefix) || crates.contains(&prefix.replace('-', "_")))
+        {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn collect_cargo_package_names(dir: &Path, depth: usize, names: &mut HashSet<String>) {
+    let manifest = dir.join("Cargo.toml");
+    if let Ok(text) = fs::read_to_string(&manifest) {
+        let mut in_package = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') {
+                in_package = trimmed == "[package]";
+            } else if in_package
+                && let Some(rest) = trimmed.strip_prefix("name")
+                && let Some(eq) = rest.trim_start().strip_prefix('=')
+            {
+                let value = eq.trim().trim_matches('"').trim_matches('\'');
+                if !value.is_empty() {
+                    names.insert(value.to_owned());
+                    names.insert(value.replace('_', "-"));
+                }
+                break;
+            }
+        }
+    }
+    if depth >= 3 {
+        return;
+    }
+    for subdir in ["crates", "bins", "packages", "libs"] {
+        let candidate = if depth == 0 {
+            dir.join(subdir)
+        } else {
+            continue;
+        };
+        collect_subdirs(&candidate, depth + 1, names);
+    }
+    if depth > 0 {
+        collect_subdirs(dir, depth + 1, names);
+    }
+}
+
+fn collect_subdirs(dir: &Path, next_depth: usize, names: &mut HashSet<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_cargo_package_names(&path, next_depth, names);
+        }
+    }
 }

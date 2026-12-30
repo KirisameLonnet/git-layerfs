@@ -34,6 +34,9 @@ pub struct Base {
     /// Whether this base carries shared build output (such as `target/`) from `git layerfs warm`.
     #[serde(default)]
     pub warm: bool,
+    /// Unix epoch seconds when this base was warmed, used to avoid churning warm bases.
+    #[serde(default)]
+    pub warmed_at: Option<u64>,
 }
 
 /// How far the files of a worktree are. It is saved before each step, so that a command killed
@@ -85,6 +88,10 @@ pub struct Record {
     /// commit does have names its [`Snapshot`].
     #[serde(default)]
     pub stamp: Option<SystemTime>,
+    /// Earlier LayerFS Branches kept pinned so turn commits remain reachable for bidirectional
+    /// rewind and fork-from-turn until the worktree is removed or compacted.
+    #[serde(default)]
+    pub pinned: Vec<String>,
 }
 
 /// What Git had for the files of one LayerFS commit. It is written before the commit.
@@ -361,6 +368,10 @@ impl Repo {
         self.git.at(&self.common)
     }
 
+    pub(crate) fn base_record(&self) -> Result<Option<Base>> {
+        self.base()
+    }
+
     fn base(&self) -> Result<Option<Base>> {
         load(&self.folder.join("base.json"))
     }
@@ -442,11 +453,18 @@ impl Repo {
         warm: bool,
     ) -> Result<()> {
         let old = self.base()?;
+        let warmed_at = warm.then(|| {
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        });
         let base = Base {
             branch,
             tree: tree.to_owned(),
             conversion: self.conversion()?,
             warm,
+            warmed_at,
         };
         copy_index(index_path, &self.base_index(&base))?;
         save(&self.folder.join("base.json"), &base)?;
@@ -539,11 +557,10 @@ impl Repo {
             .map(|base| base.branch)
             .into_iter()
             .collect::<Vec<_>>();
-        used.extend(
-            self.recorded()?
-                .into_iter()
-                .map(|worktree| worktree.record.branch),
-        );
+        for worktree in self.recorded()? {
+            used.push(worktree.record.branch);
+            used.extend(worktree.record.pinned);
+        }
         for name in names(&self.folder.join("removed"))? {
             if used.contains(&name) {
                 self.in_use(&name);
@@ -775,7 +792,7 @@ pub fn meanings(path: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     ways.into_iter().filter_map(move |way| way(path))
 }
 
-fn in_resolved_parent(path: &Path) -> Option<PathBuf> {
+pub(crate) fn in_resolved_parent(path: &Path) -> Option<PathBuf> {
     let absolute = std::path::absolute(path).ok()?;
     let name = absolute.file_name()?;
     // The parent is gone too when a folder of several worktrees was moved.
@@ -802,7 +819,7 @@ pub fn copy_index(from: &Path, to: &Path) -> Result<()> {
     copy().map_err(|error: std::io::Error| format!("{}: {error}", from.display()))
 }
 
-fn names(folder: &Path) -> Result<Vec<String>> {
+pub(crate) fn names(folder: &Path) -> Result<Vec<String>> {
     let entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -817,7 +834,7 @@ fn names(folder: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
-fn load<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+pub(crate) fn load<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
@@ -827,7 +844,7 @@ fn load<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     }
 }
 
-fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(crate) fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
     layerfs::write(path, &bytes)
 }

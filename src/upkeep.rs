@@ -15,18 +15,27 @@ use crate::mounts::{self, State};
 use crate::repo::{Files, Repo, STAGING, Worktree, copy_index, store_at};
 use crate::worktree::{PLAIN_INDEX, git_state, is_elsewhere, is_sparse, mount_one};
 
+/// Minimum interval before automatically refreshing an already-warm base on a newer tree.
+const AUTO_WARM_COOLDOWN_SECS: u64 = 30 * 60;
+/// Maximum turn index snapshots retained per Git worktree.
+const MAX_TURN_SNAPSHOTS: usize = 64;
+
 /// Let new worktrees start from the ignored files of a worktree, such as `target/`, and the
 /// files of its HEAD.
 pub fn warm(layerfs: &LayerFs, warm: &args::Warm) -> Result<()> {
     let repo = Repo::open(layerfs, layerfs.git.common_dir(None)?)?;
     let mut worktree = ready(layerfs, &repo, &warm.path)?;
-    if is_sparse(&worktree) {
+    warm_worktree(layerfs, &repo, &mut worktree)
+}
+
+pub(crate) fn warm_worktree(layerfs: &LayerFs, repo: &Repo, worktree: &mut Worktree) -> Result<()> {
+    if is_sparse(worktree) {
         return Err(format!(
             "{} is a sparse checkout; new worktrees would lack the files it leaves out",
             worktree.record.path.display()
         ));
     }
-    sync_files(layerfs, &mut worktree)?;
+    sync_files(layerfs, worktree)?;
     let tree = worktree
         .on_git_dir()
         .output(&["rev-parse", "HEAD^{tree}"])?;
@@ -34,7 +43,7 @@ pub fn warm(layerfs: &LayerFs, warm: &args::Warm) -> Result<()> {
     let store = worktree.record.store.clone();
     let staging = unique(STAGING);
     let (folder, index) = repo.stage(&store, &staging)?;
-    let copied = clean_copy(layerfs, &worktree, &tree, &staging, &folder, &index);
+    let copied = clean_copy(layerfs, worktree, &tree, &staging, &folder, &index);
     if copied.is_err() {
         let _ = layerfs.unmount(&staging);
     }
@@ -89,6 +98,21 @@ fn clean_copy(
             fs::remove_dir_all(&path)
                 .and_then(|()| fs::create_dir(&path))
                 .map_err(|error| format!("{}: {error}", path.display()))?;
+        }
+    }
+    // Strip transient compiler incremental state and lockfiles before saving the shared warm base.
+    for transient in [
+        "target/debug/incremental",
+        "target/release/incremental",
+        "target/.cargo-lock",
+    ] {
+        let path = folder.join(transient);
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_dir() {
+                let _ = fs::remove_dir_all(&path);
+            } else {
+                let _ = fs::remove_file(&path);
+            }
         }
     }
     layerfs.commit(staging, "git-layerfs warm")?;
@@ -173,31 +197,108 @@ fn sync_one(layerfs: &LayerFs, worktree: &mut Worktree, sync: &args::Sync) -> Re
 
 /// Commit the files of a worktree in use, unless they and what Git has are as in its last commit.
 fn sync_files(layerfs: &LayerFs, worktree: &mut Worktree) -> Result<()> {
+    checkpoint_worktree(layerfs, worktree).map(drop)
+}
+
+/// Checkpoint `worktree` and return `(commit_id, committed_new_changes)`.
+pub(crate) fn checkpoint_worktree(
+    layerfs: &LayerFs,
+    worktree: &mut Worktree,
+) -> Result<(String, bool)> {
     let state = git_state(worktree)?;
-    if worktree.last_state() == Some(state) && !layerfs.has_changes(&worktree.record.branch)? {
-        return worktree.stamp_pointer();
+    let (existing_commit, dirty) = layerfs.status_detail(&worktree.record.branch)?;
+    if worktree.last_state() == Some(state.clone()) && !dirty {
+        worktree.stamp_pointer()?;
+        let commit_id = match existing_commit {
+            Some(id) => id,
+            None => layerfs
+                .commit_id(&worktree.record.branch, "git-layerfs")
+                .map_err(String::from)?,
+        };
+        record_turn_snapshot(worktree, &commit_id, &state);
+        return Ok((commit_id, false));
     }
-    let committed = commit(layerfs, worktree);
-    committed.and(worktree.stamp_pointer())
+    let committed = commit_with_id(layerfs, worktree, &state);
+    let stamp = worktree.stamp_pointer();
+    let commit_id = committed?;
+    stamp?;
+    record_turn_snapshot(worktree, &commit_id, &state);
+    Ok((commit_id, true))
 }
 
 /// Commit the files, with `.git`, while the user may be changing them. The caller gives `.git`
 /// its new time afterwards, also when this fails; until then `.git` is not the current one, so a
 /// command that is killed here never makes old files pass for the latest.
 fn commit(layerfs: &LayerFs, worktree: &mut Worktree) -> Result<()> {
+    let state = git_state(worktree)?;
+    commit_with_id(layerfs, worktree, &state).map(drop)
+}
+
+fn commit_with_id(layerfs: &LayerFs, worktree: &mut Worktree, state: &str) -> Result<String> {
     // When Git runs meanwhile, its state is another one afterwards, and the files do not pass
     // for those of that state.
-    let state = git_state(worktree)?;
-    let snapshot = worktree.take_snapshot(&state)?;
-    if let Err(refusal) = layerfs.commit(&worktree.record.branch, "git-layerfs") {
-        // Each one has a copy of the index. Without a clear refusal the commit can exist, or still
-        // be made.
-        if refusal.is_certain() {
-            snapshot.delete()?;
+    let snapshot = worktree.take_snapshot(state)?;
+    let commit_id = match layerfs.commit_id(&worktree.record.branch, "git-layerfs") {
+        Ok(id) => id,
+        Err(refusal) => {
+            // Each one has a copy of the index. Without a clear refusal the commit can exist, or
+            // still be made.
+            if refusal.is_certain() {
+                snapshot.delete()?;
+            }
+            return Err(refusal.into());
         }
-        return Err(refusal.into());
+    };
+    worktree.drop_snapshots(Some(&snapshot))?;
+    Ok(commit_id)
+}
+
+fn record_turn_snapshot(worktree: &Worktree, commit_id: &str, state: &str) {
+    if commit_id.is_empty() {
+        return;
     }
-    worktree.drop_snapshots(Some(&snapshot))
+    let root = worktree.git_dir.join("layerfs-turns");
+    let slot = root.join(commit_id);
+    if slot.is_dir() {
+        return;
+    }
+    if fs::create_dir_all(&slot).is_err() {
+        return;
+    }
+    let _ = worktree.keep_index(&slot.join("index"));
+    let _ = crate::layerfs::write(&slot.join("state"), state.as_bytes());
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .to_string();
+    let _ = crate::layerfs::write(&slot.join("at"), stamp.as_bytes());
+    prune_turn_snapshots(&root);
+}
+
+fn prune_turn_snapshots(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut slots = entries
+        .flatten()
+        .map(|entry| {
+            let path = entry.path();
+            let at = fs::read_to_string(path.join("at"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u128>().ok())
+                .unwrap_or(0);
+            (at, path)
+        })
+        .collect::<Vec<_>>();
+    if slots.len() <= MAX_TURN_SNAPSHOTS {
+        return;
+    }
+    let excess = slots.len().saturating_sub(MAX_TURN_SNAPSHOTS);
+    slots.sort_by_key(|(at, _)| *at);
+    for (_, path) in slots.into_iter().take(excess) {
+        let _ = fs::remove_dir_all(path);
+    }
 }
 
 /// The worktree at `path`, which must be mounted.
@@ -223,11 +324,22 @@ fn is_ready(layerfs: &LayerFs, worktree: &Worktree) -> Result<bool> {
 /// Save the files of every worktree, mount those whose daemon has ended, and compact the Stores
 /// that have no mounted worktree and something to give back. For a program that calls this often.
 pub fn maintain(layerfs: &LayerFs) -> Result<()> {
+    maintain_idle(layerfs, &[])
+}
+
+/// Like [`maintain`], additionally excluding `busy_roots` from automatic background build-cache
+/// warming so active builds or running sessions are never sampled mid-compile.
+pub fn maintain_idle(layerfs: &LayerFs, busy_roots: &[PathBuf]) -> Result<()> {
     let mut failed = 0_usize;
     let mut report = |what: &Path, error: String| {
         log::warn!("{}: {error}", what.display());
         failed += 1;
     };
+    let resolved_busy = busy_roots
+        .iter()
+        .filter_map(|root| root.canonicalize().ok().or_else(|| Some(root.clone())))
+        .collect::<Vec<_>>();
+
     for common in layerfs.repositories()? {
         if !common.is_dir() {
             continue;
@@ -238,11 +350,29 @@ pub fn maintain(layerfs: &LayerFs) -> Result<()> {
         };
         let worktrees = repo.worktrees().map_err(|error| report(&common, error));
         let mut mounted = worktrees.is_err();
-        for worktree in worktrees.unwrap_or_default() {
+        let mut quiescent: Vec<Worktree> = Vec::new();
+        for mut worktree in worktrees.unwrap_or_default() {
             let path = worktree.record.path.clone();
-            if let Err(error) = maintain_one(layerfs, worktree, &mut mounted) {
-                report(&path, error);
+            match maintain_one(layerfs, &mut worktree, &mut mounted) {
+                Ok(true) => {
+                    let is_busy = resolved_busy
+                        .iter()
+                        .any(|busy| busy.starts_with(&path) || path.starts_with(busy));
+                    if !is_busy {
+                        quiescent.push(worktree);
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => report(&path, error),
             }
+        }
+        if let Some(mut candidate) = pick_auto_warm_candidate(&repo, quiescent)
+            && let Err(error) = warm_worktree(layerfs, &repo, &mut candidate)
+        {
+            log::warn!(
+                "auto-warm skipped for {}: {error}",
+                candidate.record.path.display()
+            );
         }
         if let Err(error) = repo.drop_held_branches(layerfs) {
             report(&common, error);
@@ -258,33 +388,103 @@ pub fn maintain(layerfs: &LayerFs) -> Result<()> {
             repo.has_waste(false);
         }
     }
+    if crate::directory::maintain(layerfs).is_err() {
+        failed += 1;
+    }
     match failed {
         0 => Ok(()),
         count => Err(format!("{count} failed")),
     }
 }
 
-/// Save the files of `worktree`, or mount it. Sets `mounted` when it uses its Store afterwards.
-fn maintain_one(layerfs: &LayerFs, mut worktree: Worktree, mounted: &mut bool) -> Result<()> {
+/// Save the files of `worktree`, or mount it. Sets `mounted` when it uses its Store afterwards,
+/// and returns `Ok(true)` when the worktree was already mounted and had no new overlay edits.
+fn maintain_one(layerfs: &LayerFs, worktree: &mut Worktree, mounted: &mut bool) -> Result<bool> {
     let record = &worktree.record;
     if record.files == Files::Adding || layerfs.home().as_deref() != Some(&record.home) {
-        return Ok(());
+        return Ok(false);
     }
     let path = record.path.clone();
     let state = mounts::state(&path);
     if matches!(state, Ok(State::Live)) && record.files == Files::Kept {
         *mounted = true;
-        return sync_files(layerfs, &mut worktree);
+        let (_, had_changes) = checkpoint_worktree(layerfs, worktree)?;
+        return Ok(!had_changes);
     }
     if let Err(error) = state {
         *mounted = true;
         return Err(error);
     }
     // Its daemon has ended since, or an earlier mount did not finish.
-    let done = mount_one(layerfs, worktree, false);
+    let owned = Worktree {
+        git: worktree.git,
+        git_dir: worktree.git_dir.clone(),
+        record: worktree.record.clone(),
+    };
+    let done = mount_one(layerfs, owned, false);
     let state = mounts::state(&path);
     *mounted |= !matches!(state, Ok(State::Unmounted | State::Foreign));
-    done
+    done.map(|()| false)
+}
+
+fn pick_auto_warm_candidate(repo: &Repo, candidates: Vec<Worktree>) -> Option<Worktree> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let base = repo.base_record().ok().flatten();
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    for worktree in candidates {
+        if is_sparse(&worktree) || has_active_build_lock(&worktree.record.path) {
+            continue;
+        }
+        let Ok(tree) = worktree.on_git_dir().output(&["rev-parse", "HEAD^{tree}"]) else {
+            continue;
+        };
+        let should_warm = match &base {
+            None => true,
+            Some(existing) if !existing.warm => true,
+            Some(existing) if existing.tree != tree => existing
+                .warmed_at
+                .is_none_or(|warmed_at| now.saturating_sub(warmed_at) >= AUTO_WARM_COOLDOWN_SECS),
+            Some(_) => false,
+        };
+        if should_warm && has_shareable_ignored(&worktree) {
+            return Some(worktree);
+        }
+    }
+    None
+}
+
+fn has_active_build_lock(worktree_root: &Path) -> bool {
+    let cargo_lock = worktree_root.join("target/.cargo-lock");
+    if let Ok(file) = fs::File::open(&cargo_lock) {
+        if file.try_lock_shared().is_err() {
+            return true;
+        }
+        let _ = file.unlock();
+    }
+    worktree_root.join(".next/lock").exists()
+}
+
+fn has_shareable_ignored(worktree: &Worktree) -> bool {
+    let Ok(entries) =
+        worktree
+            .on_files()
+            .paths(&["status", "--porcelain", "--ignored=matching", "-z"])
+    else {
+        return false;
+    };
+    entries.iter().any(|entry| {
+        let bytes = entry.as_os_str().as_bytes();
+        let Some(rel) = bytes.strip_prefix(b"!! ") else {
+            return false;
+        };
+        let path = worktree.record.path.join(OsStr::from_bytes(rel));
+        path.symlink_metadata().is_ok()
+    })
 }
 
 /// Give back the space of old build output and removed worktrees.
@@ -328,7 +528,7 @@ pub fn gc(layerfs: &LayerFs, gc: &args::Gc) -> Result<()> {
 /// The folders among `paths` that exist, each once however many paths lead to it: a command that
 /// locked one twice would wait for itself. The order is the same in every command, because `gc`
 /// locks several.
-fn distinct(paths: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
+pub(crate) fn distinct(paths: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
     let mut found = paths
         .filter_map(|path| {
             let path = path.canonicalize().ok()?;
@@ -393,7 +593,7 @@ fn gc_store(layerfs: &LayerFs, store: &str, repositories: &[PathBuf]) -> Result<
 }
 
 /// Unmount the worktrees of `repo`, noting them in `unmounted`, and answer how many are busy.
-fn collect(
+pub(crate) fn collect(
     layerfs: &LayerFs,
     repo: &Repo,
     store: &str,
@@ -462,7 +662,11 @@ fn squash(layerfs: &LayerFs, repo: &Repo, store: &str, worktree: &mut Worktree) 
     let new = repo.new_branch(store, "w")?;
     layerfs.fork_shallow(store, &new, &old)?;
     worktree.record.branch.clone_from(&new);
+    let pinned = std::mem::take(&mut worktree.record.pinned);
     worktree.save()?;
     repo.in_use(&new);
+    for branch in pinned {
+        let _ = repo.drop_branch(layerfs, store, &branch);
+    }
     repo.drop_branch(layerfs, store, &old)
 }

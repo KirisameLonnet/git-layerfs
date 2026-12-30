@@ -199,7 +199,9 @@ impl LayerFs {
 
     fn answer(&self, program: Command, arguments: &[&str]) -> Answer {
         let limit = match arguments {
-            ["workspace", "commit" | "status", ..] | ["store", "compact", ..] => LONG_LIMIT,
+            ["workspace", "commit" | "status", ..]
+            | ["store", "compact" | "doctor", ..]
+            | ["project", "init" | "export", ..] => LONG_LIMIT,
             _ => LIMIT,
         };
         self.answer_within(program, arguments, limit)
@@ -264,6 +266,13 @@ impl LayerFs {
     pub fn root(&self) -> PathBuf {
         let resolved = meanings(&self.root).last();
         resolved.unwrap_or_else(|| self.root.clone())
+    }
+
+    /// Create the LayerFS home if there is none, and return the home's name without registering
+    /// a Git repository.
+    pub fn prepare_plain(&self) -> Result<String> {
+        let _lock = self.prepare_home()?;
+        self.home().ok_or("the LayerFS home has no name".to_owned())
     }
 
     /// Create the LayerFS home if there is none, remember the repository at `common`, and return
@@ -342,6 +351,69 @@ impl LayerFs {
         Ok(store)
     }
 
+    /// Create a Store (or project in `layerfs.store`) initialized directly from `source_folder`.
+    /// Returns `(store, initial_commit)`.
+    pub fn create_store_from(&self, name: &str, source_folder: &Path) -> Result<(String, String)> {
+        let folder = source_folder
+            .to_str()
+            .ok_or("the source folder's path is not UTF-8")?;
+        let store = match &self.store {
+            Some(shared) => format!("{shared}/{name}"),
+            None => name.to_owned(),
+        };
+        let made = match &self.store {
+            Some(shared) => self.attach(shared),
+            None => self.call(&["store", "create", name]),
+        };
+        let created =
+            made.and_then(|_| self.call(&["project", "init", &project(&store), folder]))?;
+        let commit = created["commit"].as_str().unwrap_or_default().to_owned();
+        Ok((store, commit))
+    }
+
+    /// Fork `branch` at the exact LayerFS commit `at` in the history of `from_branches`.
+    pub fn fork_at(
+        &self,
+        store: &str,
+        branch: &str,
+        from_branches: &[&str],
+        at: &str,
+    ) -> Result<String> {
+        let project = project(store);
+        let mut candidates: Vec<&str> = Vec::with_capacity(from_branches.len() + 1);
+        for &candidate in from_branches {
+            if !candidate.is_empty() && !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+        if !candidates.contains(&"main") {
+            candidates.push("main");
+        }
+        let mut last_err: Option<Refusal> = None;
+        for from in candidates {
+            match self.call(&["branch", "fork", &project, branch, from, "--at", at]) {
+                Ok(answer) => return Ok(answer["commit"].as_str().unwrap_or(at).to_owned()),
+                Err(refusal) if refusal.kind == "NotFound" => last_err = Some(refusal),
+                Err(refusal) => return Err(refusal.into()),
+            }
+        }
+        Err(last_err
+            .map(String::from)
+            .unwrap_or_else(|| format!("commit {at} not found in {project}")))
+    }
+
+    /// Mount `branch` at the empty folder `path` without consulting any Git repository config.
+    pub fn mount_plain(&self, store: &str, branch: &str, path: &Path) -> Result<()> {
+        let path = path.to_str().ok_or("the workspace's path is not UTF-8")?;
+        let project = project(store);
+        let mut arguments = vec!["workspace", "mount", &project, branch, "--host"];
+        arguments.extend(["--path", path, "--name", branch]);
+        if cfg!(target_os = "linux") {
+            arguments.push("--writeback");
+        }
+        self.call_in_scope(&arguments)?;
+        Ok(())
+    }
     /// Let this computer mount the Branches of `store`. Only a PostgreSQL Store asks for it.
     fn attach(&self, store: &str) -> Answer {
         let found = self.call(&["store", "get", store])?;
@@ -441,16 +513,127 @@ impl LayerFs {
     }
 
     pub fn commit(&self, name: &str, message: &str) -> std::result::Result<(), Refusal> {
-        self.call(&["workspace", "commit", &handle(name), "-m", message])
-            .map(drop)
+        self.commit_id(name, message).map(drop)
     }
 
-    /// Whether files of the Workspace `name` other than `.git` differ from its last commit.
-    pub fn has_changes(&self, name: &str) -> Result<bool> {
-        let answer = self.call(&["workspace", "status", &handle(name)])?;
+    /// Commit the Workspace `name` and return its resulting LayerFS Commit ID.
+    pub fn commit_id(&self, name: &str, message: &str) -> std::result::Result<String, Refusal> {
+        let answer = self.call(&["workspace", "commit", &handle(name), "-m", message])?;
+        Ok(answer["commit"].as_str().unwrap_or_default().to_owned())
+    }
+
+    /// Return `(head_commit, has_non_git_pointer_changes)` for mounted Workspace `name`.
+    pub fn status_detail(&self, name: &str) -> Result<(Option<String>, bool)> {
+        let answer = self.call(&["workspace", "status", &handle(name), "--detail"])?;
+        let commit = answer["commit"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
         let changes = answer["changes"].as_array().map_or(&[][..], Vec::as_slice);
         let other = |change: &Value| change["path"] != "/.git";
-        Ok(answer["partial"] == true || changes.iter().any(other))
+        let dirty = answer["partial"] == true || changes.iter().any(other);
+        Ok((commit, dirty))
+    }
+
+    /// Collect all `commit diff --with patch --detail` items from `from` to `to`.
+    pub fn commit_diff_items(&self, store: &str, from: &str, to: &str) -> Result<Vec<Value>> {
+        if from == to {
+            return Ok(Vec::new());
+        }
+        let project = project(store);
+        let mut cursor: Option<String> = None;
+        let mut items = Vec::new();
+        loop {
+            let mut arguments = vec![
+                "commit", "diff", &project, to, "--from", from, "--with", "patch", "--detail",
+                "--limit", "500",
+            ];
+            if let Some(current) = &cursor {
+                arguments.extend(["--cursor", current]);
+            }
+            let page = self.call(&arguments)?;
+            if let Some(batch) = page["items"].as_array() {
+                items.extend(batch.iter().cloned());
+            }
+            match page["next_cursor"].as_str() {
+                Some(next) if !next.is_empty() => cursor = Some(next.to_owned()),
+                _ => return Ok(items),
+            }
+        }
+    }
+
+    /// Export `store`'s tree (or a single `rel_path` beginning with `/`) at `commit` to `dest`.
+    pub fn export_at(
+        &self,
+        store: &str,
+        commit: &str,
+        rel_path: Option<&str>,
+        dest: &Path,
+    ) -> Result<()> {
+        let dest = dest.to_str().ok_or("the export destination is not UTF-8")?;
+        let project = project(store);
+        let mut arguments = vec!["project", "export", &project, dest, "--at", commit];
+        if let Some(path) = rel_path {
+            arguments.extend(["--path", path]);
+        }
+        self.call(&arguments)?;
+        Ok(())
+    }
+
+    /// Logical `(size_bytes, file_count)` of `branch` in `store`.
+    pub fn project_stats(&self, store: &str, branch: &str) -> Result<(u64, u64)> {
+        let project = project(store);
+        let answer = self.call(&["project", "stats", &project, "--branch", branch])?;
+        let size = answer["size"].as_u64().unwrap_or(0);
+        let files = answer["file_count"].as_u64().unwrap_or(0);
+        Ok((size, files))
+    }
+
+    /// Physical and deduplicated stats JSON block of `store` (`store get --with stats`).
+    pub fn store_stats(&self, store: &str) -> Result<Value> {
+        let answer = self.call(&["store", "get", store_of(store), "--with", "stats"])?;
+        Ok(answer.get("stats").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Run `store compact --detail` on `store` and return `freed_bytes`.
+    pub fn compact_freed(&self, store: &str) -> Result<u64> {
+        let store = store_of(store);
+        let end = Instant::now() + COMPACT_WAIT;
+        loop {
+            match self.call(&["store", "compact", store, "--detail"]) {
+                Ok(answer) => return Ok(answer["freed_bytes"].as_u64().unwrap_or(0)),
+                Err(refusal)
+                    if matches!(refusal.kind.as_str(), "Busy" | "Conflict")
+                        && Instant::now() < end =>
+                {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Err(refusal) if refusal.kind == "Conflict" => {
+                    return Err(format!(
+                        "LayerFS still has the Store open after a recent removal; try again in a \
+                         minute ({})",
+                        refusal.message
+                    ));
+                }
+                Err(refusal) => return Err(refusal.into()),
+            }
+        }
+    }
+
+    /// Run `store doctor` on `store` and return `(ok, optional_message)`.
+    pub fn doctor(&self, store: &str) -> Result<(bool, Option<String>)> {
+        let store = store_of(store);
+        match self.call(&["store", "doctor", store]) {
+            Ok(answer) => {
+                let ok = answer["ok"].as_bool().unwrap_or(true);
+                let message = answer["message"]
+                    .as_str()
+                    .or_else(|| answer["reason"].as_str())
+                    .map(str::to_owned);
+                Ok((ok, message))
+            }
+            Err(refusal) => Ok((false, Some(refusal.into()))),
+        }
     }
 
     /// End the Workspace `name` and drop what it has not committed. `Busy` changes nothing.
