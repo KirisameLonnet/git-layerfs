@@ -325,6 +325,10 @@ pub(crate) fn discard(
         }
         // Its LayerFS data was deleted, so only the registration is left.
     } else {
+        let removed_slices = crate::slice::remove_for_parent(layerfs, path)?;
+        if removed_slices > 0 {
+            repo.has_waste(true);
+        }
         match state {
             State::Foreign => return Err(format!("{shown} is not a LayerFS mount")),
             State::Live => match layerfs.unmount(branch) {

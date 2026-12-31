@@ -391,6 +391,9 @@ pub fn maintain_idle(layerfs: &LayerFs, busy_roots: &[PathBuf]) -> Result<()> {
     if crate::directory::maintain(layerfs).is_err() {
         failed += 1;
     }
+    if crate::slice::maintain(layerfs).is_err() {
+        failed += 1;
+    }
     match failed {
         0 => Ok(()),
         count => Err(format!("{count} failed")),
@@ -616,7 +619,8 @@ pub(crate) fn collect(
             busy += 1;
             continue;
         };
-        let squashed = match shallow {
+        let has_slices = crate::slice::has_active_for_parent(layerfs, &worktree.record.path);
+        let squashed = match shallow && !has_slices {
             true => squash(layerfs, repo, store, &mut worktree),
             false => Ok(()),
         };

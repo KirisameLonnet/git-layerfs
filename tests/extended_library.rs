@@ -6,7 +6,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use git_layerfs::{FileChangeKind, Settings, Worktrees};
+use git_layerfs::{
+    CommitGrepOptions, EntryType, FileChangeKind, OverlayChange, Settings, Worktrees,
+};
 
 fn real_layerfs() -> Option<PathBuf> {
     if let Some(program) = std::env::var_os("LAYERFS_PROGRAM") {
@@ -298,4 +300,462 @@ fn directory_workspaces_apply_repeatedly_and_never_lose_or_leave_the_source() {
 
     assert!(worktrees.remove(None, &first, true).unwrap());
     assert!(worktrees.remove(None, &second, true).unwrap());
+}
+
+fn git_output(repo: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn real_layerfs_slices_concurrent_merge_conflict_compact_and_cascade_remove() {
+    let Some(program) = real_layerfs() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn ver() -> u32 {\n    1\n}\n").unwrap();
+    fs::write(repo.join("shared.txt"), "base line\n").unwrap();
+    fs::write(repo.join("obsolete.txt"), "delete me\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "init"]);
+
+    let mut settings = Settings::new(tmp.path().join("lfs-slice-data"));
+    settings.program = program.clone();
+    let worktrees = Worktrees::new(settings);
+
+    let parent = tmp.path().join("parent");
+    worktrees
+        .add(&repo, &parent, &["-b", "feat-parent", "--no-track", "main"])
+        .unwrap();
+    let head_before = git_output(&parent, &["rev-parse", "HEAD"]);
+    let c0 = worktrees.checkpoint(&parent).unwrap().unwrap();
+
+    // Advance parent to c1 so we can also test `at_commit: Some(&c0)`.
+    fs::write(parent.join("parent_only.txt"), "from parent\n").unwrap();
+    let _c1 = worktrees.checkpoint(&parent).unwrap().unwrap();
+
+    let slices_root = tmp.path().join(".slices");
+    let s_alpha_path = slices_root.join("alpha");
+    let s_beta_path = slices_root.join("beta");
+    let s_hist_path = slices_root.join("hist");
+    let s_noop_path = slices_root.join("noop");
+
+    let alpha = worktrees
+        .create_slice(&parent, "alpha", &s_alpha_path, None)
+        .unwrap();
+    let beta = worktrees
+        .create_slice(&parent, "beta", &s_beta_path, None)
+        .unwrap();
+    let hist = worktrees
+        .create_slice(&parent, "hist", &s_hist_path, Some(&c0.commit))
+        .unwrap();
+    let noop = worktrees
+        .create_slice(&parent, "noop", &s_noop_path, None)
+        .unwrap();
+
+    assert_eq!(alpha.parent_root, parent.canonicalize().unwrap());
+    assert_eq!(hist.base_commit, c0.commit);
+    // Slices strip `.git` so concurrent sub-agents never contend on parent's Git index lock.
+    assert!(!alpha.path.join(".git").exists());
+    assert!(!beta.path.join(".git").exists());
+    assert!(!hist.path.join("parent_only.txt").exists());
+    assert!(alpha.path.join("parent_only.txt").is_file());
+
+    // `list_slices` returns active slices sorted by id.
+    let listed = worktrees.list_slices(&parent.join("src")).unwrap();
+    let ids: Vec<&str> = listed.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, vec!["alpha", "beta", "hist", "noop"]);
+
+    // `stores()` counts parent + all 4 mounted slices = 5.
+    let stores = worktrees.stores().unwrap();
+    assert_eq!(stores.len(), 1);
+    assert_eq!(stores[0].mounted_workspaces, 5);
+
+    // Concurrent edits in `alpha` and `beta` on disjoint files.
+    fs::write(
+        alpha.path.join("src/lib.rs"),
+        "pub fn ver() -> u32 {\n    2\n}\n",
+    )
+    .unwrap();
+    fs::write(alpha.path.join("src/alpha.rs"), "pub const A: u32 = 1;\n").unwrap();
+    fs::remove_file(alpha.path.join("obsolete.txt")).unwrap();
+
+    fs::write(beta.path.join("src/beta.rs"), "pub const B: u32 = 2;\n").unwrap();
+
+    // `maintain_idle` saves mounted slices without failing, and `compact` preserves merge-base!
+    worktrees.maintain_idle(&[]).unwrap();
+    let compacted = worktrees.compact(None).unwrap();
+    assert_eq!(compacted.len(), 1);
+    assert_eq!(compacted[0].busy_workspaces, 0);
+    assert!(alpha.path.join("src/alpha.rs").is_file());
+    assert!(beta.path.join("src/beta.rs").is_file());
+
+    // Merge untouched `noop` slice -> unchanged = true, no parent remount needed.
+    let noop_merge = worktrees.merge_slice(&parent, "noop").unwrap();
+    assert!(noop_merge.merged);
+    assert!(noop_merge.unchanged);
+    assert!(noop_merge.conflicts.is_empty());
+    assert!(noop_merge.commit.is_some());
+
+    // Merge `alpha` into parent -> parent disk files & `git status` immediately reflect edits.
+    let m_alpha = worktrees.merge_slice(&parent, "alpha").unwrap();
+    assert!(m_alpha.merged);
+    assert!(!m_alpha.unchanged);
+    assert!(m_alpha.conflicts.is_empty());
+    assert!(m_alpha.commit.is_some());
+    assert_eq!(
+        fs::read_to_string(parent.join("src/lib.rs")).unwrap(),
+        "pub fn ver() -> u32 {\n    2\n}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(parent.join("src/alpha.rs")).unwrap(),
+        "pub const A: u32 = 1;\n"
+    );
+    assert!(!parent.join("obsolete.txt").exists());
+    assert_eq!(git_output(&parent, &["rev-parse", "HEAD"]), head_before);
+    let status_after_alpha = git_output(&parent, &["status", "--porcelain"]);
+    assert!(
+        status_after_alpha.contains(" M src/lib.rs"),
+        "unexpected git status:\n{status_after_alpha}"
+    );
+    assert!(
+        status_after_alpha.contains(" D obsolete.txt"),
+        "unexpected git status:\n{status_after_alpha}"
+    );
+    assert!(
+        status_after_alpha.contains("?? src/alpha.rs"),
+        "unexpected git status:\n{status_after_alpha}"
+    );
+
+    // Merge `beta` sequentially into the updated parent -> both slices' edits are present!
+    let m_beta = worktrees.merge_slice(&parent, "beta").unwrap();
+    assert!(m_beta.merged);
+    assert!(!m_beta.unchanged);
+    assert!(m_beta.conflicts.is_empty());
+    assert!(parent.join("src/alpha.rs").is_file());
+    assert_eq!(
+        fs::read_to_string(parent.join("src/beta.rs")).unwrap(),
+        "pub const B: u32 = 2;\n"
+    );
+    let status_after_beta = git_output(&parent, &["status", "--porcelain"]);
+    assert!(status_after_beta.contains("?? src/alpha.rs"));
+    assert!(status_after_beta.contains("?? src/beta.rs"));
+
+    // Conflict scenario: parent and `hist` both edit `shared.txt` differently.
+    fs::write(parent.join("shared.txt"), "parent edit\n").unwrap();
+    fs::write(hist.path.join("shared.txt"), "hist conflicting edit\n").unwrap();
+    let conflict = worktrees.merge_slice(&parent, "hist").unwrap();
+    assert!(!conflict.merged);
+    assert!(conflict.commit.is_none());
+    assert!(!conflict.unchanged);
+    assert_eq!(conflict.conflicts, vec!["shared.txt".to_owned()]);
+    // Parent mount stays completely intact with parent's version of `shared.txt`!
+    assert_eq!(
+        fs::read_to_string(parent.join("shared.txt")).unwrap(),
+        "parent edit\n"
+    );
+    assert!(parent.join("src/beta.rs").is_file());
+
+    // Explicitly remove one slice, verify idempotent `Ok(false)` on second remove.
+    assert!(worktrees.remove_slice("noop").unwrap());
+    assert!(!worktrees.remove_slice("noop").unwrap());
+    assert!(!noop.path.exists());
+
+    // Removing the parent Git worktree automatically cascades and removes remaining slices!
+    assert!(worktrees.remove(Some(&repo), &parent, true).unwrap());
+    assert!(!alpha.path.exists());
+    assert!(!beta.path.exists());
+    assert!(!hist.path.exists());
+    assert!(worktrees.list_slices(&parent).unwrap().is_empty());
+
+    // Also test slices on a non-Git directory workspace (create, merge, conflict, apply, cascade).
+    let src_dir = tmp.path().join("plain-src");
+    fs::create_dir(&src_dir).unwrap();
+    fs::write(src_dir.join("note.txt"), "v1\n").unwrap();
+    let dir_parent = tmp.path().join("dir-parent");
+    worktrees.add_directory(&src_dir, &dir_parent).unwrap();
+
+    let ds1 = worktrees
+        .create_slice(&dir_parent, "dir_s1", &slices_root.join("dir_s1"), None)
+        .unwrap();
+    let ds2 = worktrees
+        .create_slice(&dir_parent, "dir_s2", &slices_root.join("dir_s2"), None)
+        .unwrap();
+    fs::write(ds1.path.join("added.txt"), "from dir slice\n").unwrap();
+    let dm1 = worktrees.merge_slice(&dir_parent, "dir_s1").unwrap();
+    assert!(dm1.merged && !dm1.unchanged);
+    assert_eq!(
+        fs::read_to_string(dir_parent.join("added.txt")).unwrap(),
+        "from dir slice\n"
+    );
+
+    // Conflict on directory slice leaves parent untouched.
+    fs::write(dir_parent.join("note.txt"), "parent v2\n").unwrap();
+    fs::write(ds2.path.join("note.txt"), "slice v2\n").unwrap();
+    let dm2 = worktrees.merge_slice(&dir_parent, "dir_s2").unwrap();
+    assert!(!dm2.merged);
+    assert_eq!(dm2.conflicts, vec!["note.txt".to_owned()]);
+    assert_eq!(
+        fs::read_to_string(dir_parent.join("note.txt")).unwrap(),
+        "parent v2\n"
+    );
+
+    // Parent directory removal cascades cleanup of both directory slices.
+    assert!(worktrees.remove(None, &dir_parent, true).unwrap());
+    assert!(!ds1.path.exists());
+    assert!(!ds2.path.exists());
+}
+
+#[test]
+fn real_layerfs_mountless_history_inspect_and_dirty_snapshot() {
+    let Some(program) = real_layerfs() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    fs::write(
+        repo.join("src/lib.rs"),
+        "line 1: alpha\nline 2: Beta.Value\nline 3: -flag-literal\nline 4: omega\n",
+    )
+    .unwrap();
+    fs::write(repo.join("docs/guide.md"), "hello guide\n").unwrap();
+    fs::write(repo.join("raw.bin"), [0_u8, 1, 2, 3, 255]).unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "init"]);
+
+    let data_root = tmp.path().join("lfs-inspect-data");
+    let mut settings = Settings::new(&data_root);
+    settings.program = program.clone();
+    let worktrees = Worktrees::new(settings);
+
+    // Unmanaged path returns Ok(None) for dirty_snapshot.
+    assert_eq!(worktrees.dirty_snapshot(tmp.path(), 100).unwrap(), None);
+
+    let wt = tmp.path().join("wt");
+    worktrees
+        .add(&repo, &wt, &["-b", "inspect-branch", "--no-track", "main"])
+        .unwrap();
+
+    // Clean Git worktree (even with `.git` pointer file present) MUST report dirty == false!
+    let c0 = worktrees.checkpoint(&wt).unwrap().unwrap();
+    let clean = worktrees.dirty_snapshot(&wt, 100).unwrap().unwrap();
+    assert_eq!(clean.root, wt.canonicalize().unwrap());
+    assert_eq!(clean.commit, c0.commit);
+    assert!(!clean.dirty);
+    assert!(!clean.truncated);
+    assert!(clean.changes.is_empty());
+
+    // Mutate files in live mount (add, modify, delete) without checkpointing yet.
+    fs::write(wt.join("src/lib.rs"), "changed in live mount\n").unwrap();
+    fs::write(wt.join("new_a.txt"), "a\n").unwrap();
+    fs::write(wt.join("new_b.txt"), "b\n").unwrap();
+    fs::remove_file(wt.join("docs/guide.md")).unwrap();
+
+    let dirty_all = worktrees.dirty_snapshot(&wt, 100).unwrap().unwrap();
+    assert!(dirty_all.dirty);
+    assert!(!dirty_all.truncated);
+    assert_eq!(dirty_all.commit, c0.commit);
+    assert!(
+        dirty_all
+            .changes
+            .iter()
+            .all(|c| !c.path.starts_with(".git"))
+    );
+    assert!(dirty_all.changes.contains(&OverlayChange {
+        path: "src/lib.rs".into(),
+        kind: FileChangeKind::Modified,
+    }));
+    assert!(dirty_all.changes.contains(&OverlayChange {
+        path: "new_a.txt".into(),
+        kind: FileChangeKind::Added,
+    }));
+    assert!(dirty_all.changes.contains(&OverlayChange {
+        path: "docs/guide.md".into(),
+        kind: FileChangeKind::Deleted,
+    }));
+
+    // Small limit triggers `truncated == true`.
+    let dirty_small = worktrees.dirty_snapshot(&wt, 2).unwrap().unwrap();
+    assert!(dirty_small.dirty);
+    assert!(dirty_small.truncated);
+    assert_eq!(dirty_small.changes.len(), 2);
+
+    // Inspect historical commit `c0` while live mount has diverged edits — `.git` is excluded!
+    let root_page = worktrees.list_at(&wt, &c0.commit, "", 100, None).unwrap();
+    assert_eq!(root_page.commit, c0.commit);
+    assert_eq!(root_page.path, "");
+    let names: Vec<&str> = root_page.items.iter().map(|e| e.path.as_str()).collect();
+    assert!(!names.contains(&".git"));
+    assert!(names.contains(&"docs"));
+    assert!(names.contains(&"src"));
+    assert!(names.contains(&"raw.bin"));
+    let src_entry = root_page.items.iter().find(|e| e.path == "src").unwrap();
+    assert_eq!(src_entry.kind, EntryType::Dir);
+
+    // Read a line window of `src/lib.rs` at `c0` (must see original text, not live mount edit!).
+    let read_win = worktrees
+        .read_at(&wt, &c0.commit, "src/lib.rs", Some(2), Some(2))
+        .unwrap();
+    assert!(!read_win.binary);
+    assert_eq!(read_win.path, "src/lib.rs");
+    assert_eq!(read_win.start_line, Some(2));
+    assert_eq!(read_win.end_line, Some(3));
+    assert_eq!(read_win.next_line, Some(4));
+    assert_eq!(
+        read_win.text.as_deref(),
+        Some("line 2: Beta.Value\nline 3: -flag-literal\n")
+    );
+
+    // Read binary file at `c0`.
+    let bin_read = worktrees
+        .read_at(&wt, &c0.commit, "raw.bin", None, None)
+        .unwrap();
+    assert!(bin_read.binary);
+    assert!(bin_read.text.is_none());
+    assert_eq!(bin_read.size, 5);
+
+    // Glob at `c0` with folder and exclude.
+    let glob_page = worktrees
+        .glob_at(&wt, &c0.commit, "**/*", None, Some("*.bin"), 100, None)
+        .unwrap();
+    let glob_paths: Vec<&str> = glob_page.items.iter().map(|e| e.path.as_str()).collect();
+    assert!(glob_paths.contains(&"src/lib.rs"));
+    assert!(glob_paths.contains(&"docs/guide.md"));
+    assert!(!glob_paths.contains(&"raw.bin"));
+    assert!(!glob_paths.contains(&".git"));
+
+    // Grep at `c0` with case-insensitive + fixed strings (including literal `.` and leading `-`).
+    let grep_ci = worktrees
+        .grep_at(
+            &wt,
+            &c0.commit,
+            &CommitGrepOptions {
+                pattern: "beta.value".into(),
+                path: Some("src".into()),
+                include: Some("*.rs".into()),
+                exclude: None,
+                case_insensitive: true,
+                fixed_strings: true,
+                limit: 50,
+                cursor: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(grep_ci.items.len(), 1);
+    assert_eq!(grep_ci.items[0].path, "src/lib.rs");
+    assert_eq!(grep_ci.items[0].line, 2);
+    assert!(grep_ci.items[0].text.contains("Beta.Value"));
+
+    let grep_dash = worktrees
+        .grep_at(
+            &wt,
+            &c0.commit,
+            &CommitGrepOptions {
+                pattern: "-flag-literal".into(),
+                path: None,
+                include: None,
+                exclude: None,
+                case_insensitive: false,
+                fixed_strings: true,
+                limit: 50,
+                cursor: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(grep_dash.items.len(), 1);
+    assert_eq!(grep_dash.items[0].line, 3);
+
+    // Security rejections: invalid commit, `..` traversal, `.git` access.
+    assert!(worktrees.list_at(&wt, "--help00", "", 10, None).is_err());
+    assert!(worktrees.list_at(&wt, "1234", "", 10, None).is_err());
+    assert!(
+        worktrees
+            .list_at(&wt, &c0.commit, "../etc", 10, None)
+            .is_err()
+    );
+    assert!(
+        worktrees
+            .list_at(&wt, &c0.commit, ".git", 10, None)
+            .is_err()
+    );
+    assert!(
+        worktrees
+            .read_at(&wt, &c0.commit, ".git", None, None)
+            .is_err()
+    );
+    assert!(
+        worktrees
+            .read_at(&wt, &c0.commit, "src/../../etc/passwd", None, None)
+            .is_err()
+    );
+
+    // Verify zero-mount inspection works even when the workspace is UNMOUNTED!
+    let src_dir = tmp.path().join("plain-inspect");
+    fs::create_dir(&src_dir).unwrap();
+    fs::write(src_dir.join("hello.txt"), "unmounted readable\n").unwrap();
+    let dir_ws = tmp.path().join("dir-inspect");
+    worktrees.add_directory(&src_dir, &dir_ws).unwrap();
+    let dc0 = worktrees.checkpoint(&dir_ws).unwrap().unwrap();
+
+    // Unmount the directory workspace directly through layerfs CLI to simulate an unmounted state.
+    let dir_ws_list = Command::new(&program)
+        .env("LAYERFS_ROOT", data_root.join("layerfs"))
+        .env("LAYERFS_CALLER", "git_layerfs")
+        .args(["workspace", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(dir_ws_list.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&dir_ws_list.stdout).unwrap();
+    let dir_branch = parsed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|item| {
+            let ws = item["workspace"].as_str()?;
+            ws.starts_with("host:dw-").then_some(ws.to_owned())
+        })
+        .expect("mounted directory workspace handle");
+    let unmount_status = Command::new(&program)
+        .env("LAYERFS_ROOT", data_root.join("layerfs"))
+        .env("LAYERFS_CALLER", "git_layerfs")
+        .args(["workspace", "unmount", &dir_branch, "--discard", "--json"])
+        .status()
+        .unwrap();
+    assert!(unmount_status.success());
+
+    // Unmounted `dirty_snapshot` returns dirty == false, changes empty.
+    let unmounted_dirty = worktrees.dirty_snapshot(&dir_ws, 10).unwrap().unwrap();
+    assert!(!unmounted_dirty.dirty);
+    assert!(unmounted_dirty.changes.is_empty());
+
+    // Mountless `read_at` and `list_at` succeed directly from Store without mounting!
+    let unmounted_read = worktrees
+        .read_at(&dir_ws, &dc0.commit, "hello.txt", None, None)
+        .unwrap();
+    assert_eq!(unmounted_read.text.as_deref(), Some("unmounted readable\n"));
+    let unmounted_list = worktrees
+        .list_at(&dir_ws, &dc0.commit, "", 10, None)
+        .unwrap();
+    assert_eq!(unmounted_list.items.len(), 1);
+    assert_eq!(unmounted_list.items[0].path, "hello.txt");
+
+    assert!(worktrees.remove(Some(&repo), &wt, true).unwrap());
+    assert!(worktrees.remove(None, &dir_ws, true).unwrap());
 }

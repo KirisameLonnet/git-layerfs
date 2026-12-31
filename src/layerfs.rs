@@ -46,6 +46,31 @@ pub struct Refusal {
     /// Its stable name, such as `Busy`; empty when `layerfs` gave none.
     pub kind: String,
     pub message: String,
+    /// Conflicting paths reported by `layerfs branch merge` on `Conflict` (exit 125).
+    pub conflicts: Vec<String>,
+}
+
+/// Successful answer of `layerfs branch merge --into <branch> --detail`.
+#[derive(Debug)]
+pub struct MergeResult {
+    pub commit: String,
+    pub unchanged: bool,
+}
+
+/// Parsed answer of `layerfs workspace status --detail`.
+#[derive(Debug)]
+pub struct StatusChanges {
+    pub commit: String,
+    pub partial: bool,
+    pub changes: Vec<(String, String)>,
+}
+
+/// One page returned by `layerfs workspace changes`.
+#[derive(Debug)]
+pub struct WorkspaceChangesPage {
+    pub items: Vec<(String, String)>,
+    pub next_cursor: Option<String>,
+    pub partial: bool,
 }
 
 impl Refusal {
@@ -199,7 +224,8 @@ impl LayerFs {
 
     fn answer(&self, program: Command, arguments: &[&str]) -> Answer {
         let limit = match arguments {
-            ["workspace", "commit" | "status", ..]
+            ["workspace", "commit" | "status" | "changes", ..]
+            | ["branch", "merge", ..]
             | ["store", "compact" | "doctor", ..]
             | ["project", "init" | "export", ..] => LONG_LIMIT,
             _ => LIMIT,
@@ -235,12 +261,14 @@ impl LayerFs {
             Refusal {
                 kind: kind.to_owned(),
                 message,
+                conflicts: Vec::new(),
             }
         })?;
         if output.status.success() {
             return serde_json::from_slice(&output.stdout).map_err(|error| Refusal {
                 kind: BAD_ANSWER.to_owned(),
                 message: format!("`layerfs {}`: {error}", arguments.join(" ")),
+                conflicts: Vec::new(),
             });
         }
         let text = String::from_utf8_lossy(&output.stderr);
@@ -251,9 +279,22 @@ impl LayerFs {
             let value = refused.as_ref()?.get(name)?.as_str()?;
             Some(value.to_owned())
         };
+        let conflicts = refused
+            .as_ref()
+            .and_then(|value| value.get("conflicts"))
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         Err(Refusal {
             kind: field("error").unwrap_or_default(),
             message: field("message").unwrap_or_else(|| text.trim().to_owned()),
+            conflicts,
         })
     }
 
@@ -530,9 +571,284 @@ impl LayerFs {
             .filter(|id| !id.is_empty())
             .map(str::to_owned);
         let changes = answer["changes"].as_array().map_or(&[][..], Vec::as_slice);
-        let other = |change: &Value| change["path"] != "/.git";
+        let other = |change: &Value| {
+            change["path"]
+                .as_str()
+                .is_none_or(|p| p != "/.git" && !p.starts_with("/.git/"))
+        };
         let dirty = answer["partial"] == true || changes.iter().any(other);
         Ok((commit, dirty))
+    }
+
+    /// Detailed uncommitted status of mounted Workspace `name`.
+    pub fn status_changes(&self, name: &str) -> Result<StatusChanges> {
+        let answer = self.call(&["workspace", "status", &handle(name), "--detail"])?;
+        let commit = answer["commit"].as_str().unwrap_or_default().to_owned();
+        let partial = answer["partial"].as_bool().unwrap_or(false);
+        let changes = answer["changes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                let path = item["path"].as_str()?.to_owned();
+                let change = item["change"].as_str()?.to_owned();
+                Some((path, change))
+            })
+            .collect();
+        Ok(StatusChanges {
+            commit,
+            partial,
+            changes,
+        })
+    }
+
+    /// Fetch one page of uncommitted changes for mounted Workspace `name`.
+    pub fn workspace_changes_page(
+        &self,
+        name: &str,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<WorkspaceChangesPage> {
+        let limit_s = limit.clamp(1, 1000).to_string();
+        let handle = handle(name);
+        let mut arguments = vec!["workspace", "changes", &handle, "--limit", &limit_s];
+        if let Some(cursor) = cursor {
+            arguments.extend(["--cursor", cursor]);
+        }
+        let answer = self.call(&arguments)?;
+        let items = answer["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                let path = item["path"].as_str()?.to_owned();
+                let change = item["change"].as_str()?.to_owned();
+                Some((path, change))
+            })
+            .collect();
+        let next_cursor = answer["next_cursor"]
+            .as_str()
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned);
+        let partial = answer["partial"].as_bool().unwrap_or(false);
+        Ok(WorkspaceChangesPage {
+            items,
+            next_cursor,
+            partial,
+        })
+    }
+
+    /// Three-way merge `from` onto `branch`, writing the result into a new Branch `into`.
+    /// On conflict (exit 125), neither `branch` nor `into` is modified and `Refusal::conflicts`
+    /// contains the conflicting LayerFS paths.
+    pub fn merge_into(
+        &self,
+        store: &str,
+        branch: &str,
+        from: &str,
+        into: &str,
+        message: &str,
+    ) -> std::result::Result<MergeResult, Refusal> {
+        let project = project(store);
+        let answer = self.call(&[
+            "branch", "merge", &project, branch, from, "--into", into, "-m", message, "--detail",
+        ])?;
+        Ok(MergeResult {
+            commit: answer["commit"].as_str().unwrap_or_default().to_owned(),
+            unchanged: answer["unchanged"].as_bool().unwrap_or(false),
+        })
+    }
+
+    fn call_on_branches(
+        &self,
+        store: &str,
+        branches: &[&str],
+        commit: &str,
+        build: impl Fn(&str, &str) -> Vec<String>,
+    ) -> Result<Value> {
+        let project = project(store);
+        let mut candidates: Vec<&str> = Vec::with_capacity(branches.len() + 1);
+        for &candidate in branches {
+            if !candidate.is_empty() && !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+        if !candidates.contains(&"main") {
+            candidates.push("main");
+        }
+        let mut last_err: Option<Refusal> = None;
+        for branch in candidates {
+            let owned = build(&project, branch);
+            let refs = owned.iter().map(String::as_str).collect::<Vec<_>>();
+            match self.call(&refs) {
+                Ok(answer) => return Ok(answer),
+                Err(refusal) if refusal.kind == "NotFound" => last_err = Some(refusal),
+                Err(refusal) => return Err(refusal.into()),
+            }
+        }
+        Err(last_err
+            .map(String::from)
+            .unwrap_or_else(|| format!("commit {commit} not found in {project}")))
+    }
+
+    /// List entries of `folder` (must start with `/`) at `commit` without mounting.
+    pub fn file_list(
+        &self,
+        store: &str,
+        branches: &[&str],
+        folder: &str,
+        commit: &str,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Value> {
+        let limit_s = limit.clamp(1, 1000).to_string();
+        self.call_on_branches(store, branches, commit, |project, branch| {
+            let mut args = vec![
+                "file".to_owned(),
+                "list".to_owned(),
+                project.to_owned(),
+                branch.to_owned(),
+                folder.to_owned(),
+                "--at".to_owned(),
+                commit.to_owned(),
+                "--limit".to_owned(),
+                limit_s.clone(),
+                "--detail".to_owned(),
+            ];
+            if let Some(c) = cursor {
+                args.push("--cursor".to_owned());
+                args.push(c.to_owned());
+            }
+            args
+        })
+    }
+
+    /// Read a file (must start with `/`) at `commit` without mounting.
+    pub fn file_read(
+        &self,
+        store: &str,
+        branches: &[&str],
+        file_path: &str,
+        commit: &str,
+        start_line: Option<u64>,
+        max_lines: Option<u64>,
+    ) -> Result<Value> {
+        self.call_on_branches(store, branches, commit, |project, branch| {
+            let mut args = vec![
+                "file".to_owned(),
+                "read".to_owned(),
+                project.to_owned(),
+                branch.to_owned(),
+                file_path.to_owned(),
+                "--at".to_owned(),
+                commit.to_owned(),
+                "--detail".to_owned(),
+            ];
+            if let Some(line) = start_line {
+                args.push("--line".to_owned());
+                args.push(line.to_string());
+            }
+            if let Some(limit) = max_lines {
+                args.push("--limit".to_owned());
+                args.push(limit.to_string());
+            }
+            args
+        })
+    }
+
+    /// Glob files under `folder` (must start with `/`) at `commit` without mounting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn file_glob(
+        &self,
+        store: &str,
+        branches: &[&str],
+        pattern: &str,
+        folder: &str,
+        exclude: Option<&str>,
+        commit: &str,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Value> {
+        let limit_s = limit.clamp(1, 1000).to_string();
+        self.call_on_branches(store, branches, commit, |project, branch| {
+            let mut args = vec![
+                "file".to_owned(),
+                "glob".to_owned(),
+                project.to_owned(),
+                branch.to_owned(),
+                "--at".to_owned(),
+                commit.to_owned(),
+                "--limit".to_owned(),
+                limit_s.clone(),
+                "--detail".to_owned(),
+            ];
+            if let Some(ex) = exclude {
+                args.push("--exclude".to_owned());
+                args.push(ex.to_owned());
+            }
+            if let Some(c) = cursor {
+                args.push("--cursor".to_owned());
+                args.push(c.to_owned());
+            }
+            args.push("--".to_owned());
+            args.push(pattern.to_owned());
+            args.push(folder.to_owned());
+            args
+        })
+    }
+
+    /// Grep files under `path` (must start with `/`) at `commit` without mounting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn file_grep(
+        &self,
+        store: &str,
+        branches: &[&str],
+        pattern: &str,
+        path: &str,
+        include: Option<&str>,
+        exclude: Option<&str>,
+        case_insensitive: bool,
+        fixed_strings: bool,
+        commit: &str,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Value> {
+        let limit_s = limit.clamp(1, 1000).to_string();
+        self.call_on_branches(store, branches, commit, |project, branch| {
+            let mut args = vec![
+                "file".to_owned(),
+                "grep".to_owned(),
+                project.to_owned(),
+                branch.to_owned(),
+                "--at".to_owned(),
+                commit.to_owned(),
+                "--limit".to_owned(),
+                limit_s.clone(),
+                "--detail".to_owned(),
+            ];
+            if let Some(inc) = include {
+                args.push("--include".to_owned());
+                args.push(inc.to_owned());
+            }
+            if let Some(ex) = exclude {
+                args.push("--exclude".to_owned());
+                args.push(ex.to_owned());
+            }
+            if case_insensitive {
+                args.push("-i".to_owned());
+            }
+            if fixed_strings {
+                args.push("--fixed".to_owned());
+            }
+            if let Some(c) = cursor {
+                args.push("--cursor".to_owned());
+                args.push(c.to_owned());
+            }
+            args.push("--".to_owned());
+            args.push(pattern.to_owned());
+            args.push(path.to_owned());
+            args
+        })
     }
 
     /// Collect all `commit diff --with patch --detail` items from `from` to `to`.

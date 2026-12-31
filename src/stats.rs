@@ -8,9 +8,13 @@ use crate::directory::{self, DirWorkspaceRecord, Group};
 use crate::layerfs::{LayerFs, SHORT_WAIT, store_of, unique};
 use crate::mounts::{self, State};
 use crate::repo::{Files, Record, Repo, load, store_at};
+use crate::slice::{self, SliceRecord};
 use crate::upkeep::{collect, distinct};
 use crate::worktree::{find_containing, mount_one};
-use crate::{CompactOutcome, DoctorOutcome, Result, StoreUsage, WorkspaceUsage};
+use crate::{
+    CompactOutcome, DirtySnapshot, DoctorOutcome, FileChangeKind, OverlayChange, Result,
+    StoreUsage, WorkspaceUsage,
+};
 
 /// Return logical usage and dirty state for the LayerFS workspace matching or containing `path`,
 /// or `Ok(None)` if `path` is not managed by this LayerFS home.
@@ -92,6 +96,142 @@ pub fn is_dirty(layerfs: &LayerFs, path: &Path) -> Result<Option<bool>> {
     Ok(None)
 }
 
+/// Incremental snapshot of uncommitted overlay changes for the LayerFS workspace matching or
+/// containing `path`, capped at `limit` entries. Returns `Ok(None)` when `path` is not managed
+/// by this LayerFS home.
+pub fn dirty_snapshot(
+    layerfs: &LayerFs,
+    path: &Path,
+    limit: usize,
+) -> Result<Option<DirtySnapshot>> {
+    let Some((root, branch)) = resolve_mounted_target(layerfs, path)? else {
+        return Ok(None);
+    };
+    if mounts::state(&root)? != State::Live {
+        return Ok(Some(DirtySnapshot {
+            root,
+            commit: String::new(),
+            dirty: false,
+            truncated: false,
+            changes: Vec::new(),
+        }));
+    }
+
+    let status = layerfs.status_changes(&branch)?;
+    collect_dirty_snapshot(layerfs, root, &branch, status, limit).map(Some)
+}
+
+fn collect_dirty_snapshot(
+    layerfs: &LayerFs,
+    root: PathBuf,
+    branch: &str,
+    status: crate::layerfs::StatusChanges,
+    limit: usize,
+) -> Result<DirtySnapshot> {
+    if !status.partial {
+        let mut filtered = status
+            .changes
+            .into_iter()
+            .filter_map(|(raw_path, raw_change)| to_overlay_change(&raw_path, &raw_change))
+            .collect::<Vec<_>>();
+        let dirty = !filtered.is_empty();
+        let truncated = filtered.len() > limit;
+        filtered.truncate(limit);
+        return Ok(DirtySnapshot {
+            root,
+            commit: status.commit,
+            dirty,
+            truncated,
+            changes: filtered,
+        });
+    }
+
+    // Large overlay (`partial == true`): paginate via `workspace changes` up to `limit`.
+    let page_size = limit.saturating_add(2).clamp(1, 1000);
+    let mut cursor: Option<String> = None;
+    let mut collected = Vec::with_capacity(limit.min(1000));
+    let mut dirty = false;
+    let mut truncated = false;
+
+    loop {
+        let page = layerfs.workspace_changes_page(branch, page_size, cursor.as_deref())?;
+        for (raw_path, raw_change) in page.items {
+            let Some(change) = to_overlay_change(&raw_path, &raw_change) else {
+                continue;
+            };
+            dirty = true;
+            if collected.len() < limit {
+                collected.push(change);
+            } else {
+                truncated = true;
+                break;
+            }
+        }
+        if truncated {
+            break;
+        }
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => {
+                if page.partial {
+                    dirty = true;
+                    truncated = true;
+                }
+                break;
+            }
+        }
+    }
+
+    Ok(DirtySnapshot {
+        root,
+        commit: status.commit,
+        dirty,
+        truncated,
+        changes: collected,
+    })
+}
+
+fn resolve_mounted_target(layerfs: &LayerFs, path: &Path) -> Result<Option<(PathBuf, String)>> {
+    let Some(home) = layerfs.home() else {
+        return Ok(None);
+    };
+    if let Some((_, git_dir)) = find_containing(layerfs, path, true)? {
+        let Some(record) = load::<Record>(&git_dir.join("layerfs.json"))? else {
+            return Ok(None);
+        };
+        if record.home != home {
+            return Ok(None);
+        }
+        return Ok(Some((record.path, record.branch)));
+    }
+    if let Some(dir_ws) = directory::find_record(layerfs, path, true)? {
+        if dir_ws.home != home {
+            return Ok(None);
+        }
+        return Ok(Some((dir_ws.path, dir_ws.branch)));
+    }
+    if let Some(sl) = slice::find_record(layerfs, path, true)? {
+        return Ok(Some((sl.path, sl.branch)));
+    }
+    Ok(None)
+}
+
+fn to_overlay_change(raw_path: &str, raw_change: &str) -> Option<OverlayChange> {
+    let rel = raw_path.strip_prefix('/').unwrap_or(raw_path);
+    if rel.is_empty() || rel == ".git" || rel.starts_with(".git/") {
+        return None;
+    }
+    let kind = match raw_change {
+        "added" => FileChangeKind::Added,
+        "removed" | "deleted" => FileChangeKind::Deleted,
+        _ => FileChangeKind::Modified,
+    };
+    Some(OverlayChange {
+        path: rel.to_owned(),
+        kind,
+    })
+}
+
 #[derive(Default)]
 struct StoreAccumulator {
     mounted_workspaces: usize,
@@ -139,6 +279,11 @@ pub fn stores(layerfs: &LayerFs) -> Result<Vec<StoreUsage>> {
                 entry.mounted_workspaces += 1;
             }
         }
+    }
+
+    for (store, count) in slice::count_mounted_by_store(layerfs)? {
+        let entry = map.entry(store).or_default();
+        entry.mounted_workspaces += count;
     }
 
     let mut out = Vec::with_capacity(map.len());
@@ -219,6 +364,7 @@ fn compact_one(
 
     let mut unmounted_git = Vec::new();
     let mut unmounted_dirs: Vec<(usize, DirWorkspaceRecord)> = Vec::new();
+    let mut unmounted_slices: Vec<SliceRecord> = Vec::new();
     let mut busy = 0_usize;
 
     for (repo, used) in &repos {
@@ -227,6 +373,7 @@ fn compact_one(
     for (g_idx, group) in groups.iter().enumerate() {
         busy += collect_dir_group(layerfs, group, store, g_idx, &mut unmounted_dirs)?;
     }
+    busy += slice::collect_for_store(layerfs, store, &mut unmounted_slices)?;
 
     let compact_res = if busy == 0 {
         Some(layerfs.compact_freed(store))
@@ -245,6 +392,13 @@ fn compact_one(
     for (g_idx, mut ws) in unmounted_dirs {
         let path = ws.path.clone();
         if let Err(error) = directory::mount_one(layerfs, &groups[g_idx], &mut ws) {
+            log::warn!("{}: {error}", path.display());
+            remount_failures += 1;
+        }
+    }
+    for sl in unmounted_slices {
+        let path = sl.path.clone();
+        if let Err(error) = slice::mount_one(layerfs, &sl) {
             log::warn!("{}: {error}", path.display());
             remount_failures += 1;
         }
@@ -306,7 +460,7 @@ fn collect_dir_group(
                     busy += 1;
                     continue;
                 }
-                if shallow {
+                if shallow && !slice::has_active_for_parent(layerfs, &ws.path) {
                     let old = ws.branch.clone();
                     let new = unique("dw");
                     if layerfs.fork_shallow(&ws.store, &new, &old).is_ok() {
@@ -346,4 +500,72 @@ pub fn doctor(layerfs: &LayerFs, store_filter: Option<&str>) -> Result<Vec<Docto
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::layerfs::StatusChanges;
+    use crate::{Settings, process};
+
+    fn fake_layerfs(script: &str, folder: &Path) -> LayerFs {
+        let program = folder.join("layerfs");
+        let mut write = Command::new("sh");
+        write
+            .args(["-c", "cat > \"$1\"; chmod +x \"$1\"", "sh"])
+            .arg(&program);
+        let text = format!("#!/bin/sh\n{script}\n");
+        process::run(&mut write, text.as_bytes(), Duration::from_secs(10)).unwrap();
+        LayerFs::with(Settings {
+            program,
+            ..Settings::new(folder)
+        })
+    }
+
+    #[test]
+    fn partial_dirty_snapshot_paginates_filters_git_and_truncates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lfs = fake_layerfs(
+            r#"
+case "$*" in
+  *"--cursor c2"*)
+    echo '{"items":[{"path":"/c.txt","change":"removed"},{"path":"/d.txt","change":"added"}],"next_cursor":null,"partial":false}'
+    ;;
+  *)
+    echo '{"items":[{"path":"/.git","change":"modified"},{"path":"/a.txt","change":"added"},{"path":"/b.txt","change":"modified"}],"next_cursor":"c2","partial":false}'
+    ;;
+esac
+"#,
+            tmp.path(),
+        );
+        let status = StatusChanges {
+            commit: "0123456789abcdef".to_owned(),
+            partial: true,
+            changes: Vec::new(),
+        };
+        let snap = collect_dirty_snapshot(&lfs, PathBuf::from("/ws"), "w1", status, 3).unwrap();
+        assert!(snap.dirty);
+        assert!(snap.truncated);
+        assert_eq!(snap.commit, "0123456789abcdef");
+        assert_eq!(
+            snap.changes,
+            vec![
+                OverlayChange {
+                    path: "a.txt".into(),
+                    kind: FileChangeKind::Added
+                },
+                OverlayChange {
+                    path: "b.txt".into(),
+                    kind: FileChangeKind::Modified
+                },
+                OverlayChange {
+                    path: "c.txt".into(),
+                    kind: FileChangeKind::Deleted
+                },
+            ]
+        );
+    }
 }

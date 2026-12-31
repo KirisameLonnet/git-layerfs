@@ -41,10 +41,12 @@ pub mod command_line;
 mod diff;
 mod directory;
 mod git;
+mod inspect;
 mod layerfs;
 mod mounts;
 mod process;
 mod repo;
+mod slice;
 mod stats;
 mod turn;
 mod upkeep;
@@ -191,6 +193,179 @@ pub struct ApplyOutcome {
     pub conflicts: Vec<String>,
 }
 
+/// Metadata of a zero-copy sub-slice forked from a LayerFS workspace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SliceInfo {
+    /// Caller-chosen identifier unique within this LayerFS home.
+    pub id: String,
+    /// Canonical root path of the parent workspace.
+    pub parent_root: PathBuf,
+    /// Canonical mount path of this slice.
+    pub path: PathBuf,
+    /// Backing LayerFS Store identifier.
+    pub store: String,
+    /// LayerFS Commit ID the slice was forked from.
+    pub base_commit: String,
+}
+
+/// Result of three-way merging a sub-slice back into its parent workspace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SliceMergeOutcome {
+    /// Whether the merge succeeded (`false` when file conflicts prevented merging).
+    pub merged: bool,
+    /// Resulting LayerFS Commit ID on the parent workspace when `merged` is `true`.
+    pub commit: Option<String>,
+    /// Sorted, deduplicated workspace-relative paths that conflicted (empty when `merged` is `true`).
+    pub conflicts: Vec<String>,
+    /// Whether the slice had no net changes to apply onto the parent workspace.
+    pub unchanged: bool,
+}
+
+/// Kind of filesystem entry in a historical LayerFS commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryType {
+    /// Regular file.
+    File,
+    /// Directory.
+    Dir,
+    /// Symbolic link.
+    Symlink,
+    /// Any other entry kind.
+    Other,
+}
+
+/// One entry returned by historical directory listing or globbing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitEntry {
+    /// Final path component (file or directory name).
+    pub name: String,
+    /// Path relative to the workspace root, without a leading `/`.
+    pub path: String,
+    /// Entry kind.
+    pub kind: EntryType,
+    /// File size in bytes when reported by LayerFS.
+    pub size: Option<u64>,
+}
+
+/// One page of directory entries read from a historical LayerFS commit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitListPage {
+    /// Resolved LayerFS Commit ID.
+    pub commit: String,
+    /// Listed folder path relative to the workspace root (`""` for the root).
+    pub path: String,
+    /// Entries on this page (excluding `.git`).
+    pub items: Vec<CommitEntry>,
+    /// Pagination cursor for fetching the next page, if any.
+    pub next_cursor: Option<String>,
+}
+
+/// Contents or metadata of one file read from a historical LayerFS commit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitFileRead {
+    /// Resolved LayerFS Commit ID.
+    pub commit: String,
+    /// File path relative to the workspace root, without a leading `/`.
+    pub path: String,
+    /// Total file size in bytes.
+    pub size: u64,
+    /// Whether LayerFS classified the file as binary.
+    pub binary: bool,
+    /// UTF-8 text window when `binary` is `false`.
+    pub text: Option<String>,
+    /// First 1-based line number returned, if any.
+    pub start_line: Option<u64>,
+    /// Last 1-based line number returned, if any.
+    pub end_line: Option<u64>,
+    /// Next 1-based line number to pass for continuing the read, if truncated.
+    pub next_line: Option<u64>,
+    /// Whether any returned line was truncated for length.
+    pub line_truncated: bool,
+}
+
+/// One page of glob matches read from a historical LayerFS commit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitGlobPage {
+    /// Resolved LayerFS Commit ID.
+    pub commit: String,
+    /// Matching entries on this page (excluding `.git`).
+    pub items: Vec<CommitEntry>,
+    /// Pagination cursor for fetching the next page, if any.
+    pub next_cursor: Option<String>,
+}
+
+/// One line match returned by historical grep.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitGrepMatch {
+    /// File path relative to the workspace root, without a leading `/`.
+    pub path: String,
+    /// 1-based line number within the file.
+    pub line: u64,
+    /// Matched line text.
+    pub text: String,
+    /// Whether the line text was truncated.
+    pub line_truncated: bool,
+    /// Whether this entry is a surrounding context line rather than a direct match.
+    pub is_context: bool,
+}
+
+/// Query options for [`Worktrees::grep_at`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitGrepOptions {
+    /// Regular expression or literal string (when `fixed_strings` is `true`) to search for.
+    pub pattern: String,
+    /// Optional file or folder path relative to the workspace root to restrict the search to.
+    pub path: Option<String>,
+    /// Optional glob pattern of paths to include.
+    pub include: Option<String>,
+    /// Optional glob pattern of paths to exclude.
+    pub exclude: Option<String>,
+    /// Match letters case-insensitively.
+    pub case_insensitive: bool,
+    /// Treat `pattern` as literal text instead of a regular expression.
+    pub fixed_strings: bool,
+    /// Maximum number of matches to return (clamped to `1..=1000`).
+    pub limit: usize,
+    /// Pagination cursor from a previous [`CommitGrepPage`].
+    pub cursor: Option<String>,
+}
+
+/// One page of grep matches read from a historical LayerFS commit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitGrepPage {
+    /// Resolved LayerFS Commit ID.
+    pub commit: String,
+    /// Matching lines on this page (excluding `.git`).
+    pub items: Vec<CommitGrepMatch>,
+    /// Pagination cursor for fetching the next page, if any.
+    pub next_cursor: Option<String>,
+}
+
+/// One uncommitted overlay entry reported by [`Worktrees::dirty_snapshot`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayChange {
+    /// Path relative to the workspace root, without a leading `/`.
+    pub path: String,
+    /// Whether the entry was added, modified, or deleted in the overlay.
+    pub kind: FileChangeKind,
+}
+
+/// Incremental snapshot of uncommitted overlay changes for a mounted LayerFS workspace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirtySnapshot {
+    /// Canonical root folder of the workspace.
+    pub root: PathBuf,
+    /// Base LayerFS Commit ID the overlay is mounted on.
+    pub commit: String,
+    /// Whether any non-`.git` uncommitted overlay changes exist.
+    pub dirty: bool,
+    /// Whether more uncommitted entries exist beyond the requested `limit`.
+    pub truncated: bool,
+    /// Up to `limit` uncommitted overlay entries (excluding `.git`).
+    pub changes: Vec<OverlayChange>,
+}
+
 /// Where LayerFS is, and where its data goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -240,10 +415,10 @@ impl Worktrees {
         }
     }
 
-    /// Whether a worktree or directory workspace was ever added with this data.
+    /// Whether a worktree, directory workspace, or sub-slice was ever added with this data.
     #[must_use]
     pub fn is_used(&self) -> bool {
-        self.layerfs.is_used() || directory::is_used(&self.layerfs)
+        self.layerfs.is_used() || directory::is_used(&self.layerfs) || slice::is_used(&self.layerfs)
     }
 
     /// Create a Git worktree at `path` of the repository that the folder `repository` is in.
@@ -354,26 +529,28 @@ impl Worktrees {
         worktree::prune(&self.layerfs, Some(repository), &args::Prune::default()).map_err(Error)
     }
 
-    /// Mount every worktree and directory workspace of this data that is not mounted, as after a
-    /// reboot.
+    /// Mount every worktree, directory workspace, and active sub-slice of this data that is not
+    /// mounted, as after a reboot.
     ///
     /// # Errors
     /// When some could not be mounted. The others are.
     pub fn mount_all(&self) -> std::result::Result<(), Error> {
         let git_res = worktree::mount_all(&self.layerfs);
         let dir_res = directory::mount_all(&self.layerfs);
-        git_res.and(dir_res).map_err(Error)
+        let slice_res = slice::mount_all(&self.layerfs);
+        git_res.and(dir_res).and(slice_res).map_err(Error)
     }
 
-    /// Make the empty folders of unmounted worktrees and directory workspaces read-only until they
-    /// are mounted.
+    /// Make the empty folders of unmounted worktrees, directory workspaces, and active sub-slices
+    /// read-only until they are mounted.
     ///
     /// # Errors
-    /// When the list of repositories or directories cannot be read.
+    /// When the list of repositories, directories, or slices cannot be read.
     pub fn protect_unmounted(&self) -> std::result::Result<(), Error> {
         let git_res = worktree::protect_unmounted(&self.layerfs);
         let dir_res = directory::protect_unmounted(&self.layerfs);
-        git_res.and(dir_res).map_err(Error)
+        let slice_res = slice::protect_unmounted(&self.layerfs);
+        git_res.and(dir_res).and(slice_res).map_err(Error)
     }
 
     /// Save the files of every workspace in LayerFS, mount those whose daemon has ended, promote
@@ -464,6 +641,164 @@ impl Worktrees {
     /// When LayerFS fails to query workspace status.
     pub fn is_dirty(&self, path: &Path) -> std::result::Result<Option<bool>, Error> {
         stats::is_dirty(&self.layerfs, path).map_err(Error)
+    }
+
+    /// Return an incremental snapshot of uncommitted overlay changes (excluding `.git`) for the
+    /// LayerFS workspace containing `path`, capped at `limit` entries, or `Ok(None)` when `path`
+    /// is not managed by this home.
+    ///
+    /// # Errors
+    /// When LayerFS fails to query workspace status or paginate overlay changes.
+    pub fn dirty_snapshot(
+        &self,
+        path: &Path,
+        limit: usize,
+    ) -> std::result::Result<Option<DirtySnapshot>, Error> {
+        stats::dirty_snapshot(&self.layerfs, path, limit).map_err(Error)
+    }
+
+    /// Fork and mount a zero-copy sub-slice from the mounted LayerFS workspace containing
+    /// `parent_path` at `mount_path`.
+    ///
+    /// The parent workspace is checkpointed first. When `at_commit` is `Some(commit)`, the slice
+    /// forks at that historical commit; otherwise it forks at the freshly created parent
+    /// checkpoint. Any `.git` pointer inherited from a Git worktree checkpoint is removed from the
+    /// slice mount so concurrent sub-agents never contend on the parent's Git index lock.
+    ///
+    /// # Errors
+    /// When `slice_id` or `mount_path` is invalid, `parent_path` is not a mounted workspace of
+    /// this home, or LayerFS refuses to fork or mount.
+    pub fn create_slice(
+        &self,
+        parent_path: &Path,
+        slice_id: &str,
+        mount_path: &Path,
+        at_commit: Option<&str>,
+    ) -> std::result::Result<SliceInfo, Error> {
+        slice::create(&self.layerfs, parent_path, slice_id, mount_path, at_commit).map_err(Error)
+    }
+
+    /// List all active sub-slices belonging to the parent workspace containing `parent_path`,
+    /// sorted lexicographically by [`SliceInfo::id`].
+    ///
+    /// # Errors
+    /// When slice metadata on disk is unreadable.
+    pub fn list_slices(&self, parent_path: &Path) -> std::result::Result<Vec<SliceInfo>, Error> {
+        slice::list(&self.layerfs, parent_path).map_err(Error)
+    }
+
+    /// Three-way merge `slice_id` back into its parent workspace at `parent_path`.
+    ///
+    /// Uncommitted edits in the slice and parent workspace are saved before merging. On file
+    /// conflicts, the parent workspace mount is left untouched and [`SliceMergeOutcome::merged`]
+    /// is `false` with sorted conflict paths in [`SliceMergeOutcome::conflicts`]. The slice itself
+    /// remains mounted until explicitly removed with [`Self::remove_slice`].
+    ///
+    /// # Errors
+    /// When the slice or parent workspace is missing, unmounted, or busy during remount.
+    pub fn merge_slice(
+        &self,
+        parent_path: &Path,
+        slice_id: &str,
+    ) -> std::result::Result<SliceMergeOutcome, Error> {
+        slice::merge(&self.layerfs, parent_path, slice_id).map_err(Error)
+    }
+
+    /// Unmount and delete the sub-slice `slice_id` and its backing LayerFS branch.
+    ///
+    /// # Returns
+    /// `Ok(false)` when no slice with `slice_id` exists in this home.
+    ///
+    /// # Errors
+    /// When `slice_id` is invalid, the slice mount is busy, or cleanup fails.
+    pub fn remove_slice(&self, slice_id: &str) -> std::result::Result<bool, Error> {
+        slice::remove(&self.layerfs, slice_id).map_err(Error)
+    }
+
+    /// List entries of `folder` at historical `commit` in the workspace containing
+    /// `workspace_path`, reading directly from the LayerFS Store without mounting or touching any
+    /// live mount.
+    ///
+    /// # Errors
+    /// When `commit` or `folder` is invalid, `.git` is requested, or LayerFS refuses.
+    pub fn list_at(
+        &self,
+        workspace_path: &Path,
+        commit: &str,
+        folder: &str,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> std::result::Result<CommitListPage, Error> {
+        inspect::list_at(&self.layerfs, workspace_path, commit, folder, limit, cursor)
+            .map_err(Error)
+    }
+
+    /// Read `file_path` (or a 1-based line window of it) at historical `commit` in the workspace
+    /// containing `workspace_path`, directly from the LayerFS Store without mounting.
+    ///
+    /// # Errors
+    /// When `commit`, `file_path`, or line bounds are invalid, `.git` is requested, or LayerFS
+    /// refuses.
+    pub fn read_at(
+        &self,
+        workspace_path: &Path,
+        commit: &str,
+        file_path: &str,
+        start_line: Option<u64>,
+        max_lines: Option<u64>,
+    ) -> std::result::Result<CommitFileRead, Error> {
+        inspect::read_at(
+            &self.layerfs,
+            workspace_path,
+            commit,
+            file_path,
+            start_line,
+            max_lines,
+        )
+        .map_err(Error)
+    }
+
+    /// Match files by glob `pattern` under `folder` (defaulting to the workspace root) at
+    /// historical `commit` without mounting.
+    ///
+    /// # Errors
+    /// When `commit`, `pattern`, or `folder` is invalid, `.git` is requested, or LayerFS refuses.
+    #[allow(clippy::too_many_arguments)]
+    pub fn glob_at(
+        &self,
+        workspace_path: &Path,
+        commit: &str,
+        pattern: &str,
+        folder: Option<&str>,
+        exclude: Option<&str>,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> std::result::Result<CommitGlobPage, Error> {
+        inspect::glob_at(
+            &self.layerfs,
+            workspace_path,
+            commit,
+            pattern,
+            folder,
+            exclude,
+            limit,
+            cursor,
+        )
+        .map_err(Error)
+    }
+
+    /// Search file contents at historical `commit` in the workspace containing `workspace_path`
+    /// without mounting.
+    ///
+    /// # Errors
+    /// When `commit` or `options` are invalid, `.git` is requested, or LayerFS refuses.
+    pub fn grep_at(
+        &self,
+        workspace_path: &Path,
+        commit: &str,
+        options: &CommitGrepOptions,
+    ) -> std::result::Result<CommitGrepPage, Error> {
+        inspect::grep_at(&self.layerfs, workspace_path, commit, options).map_err(Error)
     }
 
     /// Summarize physical disk size, logical size, stored bytes, and reclaimable space for every

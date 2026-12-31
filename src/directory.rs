@@ -80,6 +80,10 @@ impl Group {
         load(&self.folder.join("source.json"))
     }
 
+    pub(crate) fn source_base_branch(&self) -> Result<Option<String>> {
+        Ok(self.source_record()?.map(|rec| rec.base_branch))
+    }
+
     fn save_source(&self, record: &SourceRecord) -> Result<()> {
         save(&self.folder.join("source.json"), record)
     }
@@ -409,6 +413,10 @@ pub(crate) fn remove(layerfs: &LayerFs, path: &Path) -> Result<bool> {
     let Some(record) = group.workspaces()?.into_iter().find(|ws| ws.id == found.id) else {
         return Ok(false);
     };
+    let removed_slices = crate::slice::remove_for_parent(layerfs, &record.path)?;
+    if removed_slices > 0 {
+        group.set_waste(true);
+    }
     let shown = record.path.display();
     match mounts::state(&record.path)? {
         State::Foreign => return Err(format!("{shown} is not a LayerFS mount")),
